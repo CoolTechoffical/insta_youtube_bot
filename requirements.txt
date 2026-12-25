@@ -6,3 +6,4 @@ pillow
 flask
 yt-dlp
 requests
+imageio-ffmpeg
