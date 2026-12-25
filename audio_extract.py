@@ -64,7 +64,7 @@ async def extract_and_send(message, get_source):
 
 async def aurl(_, message):
     if len(message.command) < 2 or not message.command[1].startswith(("http://", "https://")):
-        return await message.reply("Usage: `/aurl <video_url>`")
+       return await message.reply("Usage: `/aurl VIDEO_LINK`")
     url = message.command[1]
     await extract_and_send(message, lambda folder: asyncio.to_thread(download, url, folder))
 
