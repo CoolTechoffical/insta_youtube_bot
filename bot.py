@@ -1232,7 +1232,7 @@ async def health_command(_, msg):
 # IMAGE TO VIDEO HANDLERS
 # ============================================================
 
-register_image_video_handlers(bot)
+register_image_video_handlers(bot, skip_document=upscale_waiting.__contains__)
 
 
 # ============================================================
