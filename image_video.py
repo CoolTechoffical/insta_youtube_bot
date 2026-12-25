@@ -50,8 +50,11 @@ OPTIONS = {
     "quality": [("480", "480p (fast)"), ("720", "720p (slow)")],
     "fps": [("15", "15 fps"), ("24", "24 fps"), ("30", "30 fps")],
     "length": [("auto", "Auto length"), ("15", "15s"), ("30", "30s"), ("60", "60s"), ("120", "2 min")],
+    "music": [("cut", "✂️ Cut song to video"), ("full", "🎵 Video = song length")],
+    "volume": [("50", "🔈 50%"), ("100", "🔉 100%"), ("150", "🔊 150%"), ("200", "📢 200%")],
 }
-DEFAULTS = {"mood": "auto", "shape": "auto", "quality": "480", "fps": "24", "length": "auto"}
+DEFAULTS = {"mood": "auto", "shape": "auto", "quality": "480", "fps": "24", "length": "auto",
+            "music": "cut", "volume": "100"}
 
 # mood: (B,G,R gain), saturation, contrast, lift, vignette, grain, glow, transitions, motions, sec
 MOODS = {
@@ -244,6 +247,16 @@ def transition(a, b, name, t):
 
 
 # ---------------- RENDER ----------------
+def audio_seconds(path):
+    text = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-i", path],
+                          capture_output=True, text=True, errors="ignore").stderr
+    found = re.search(r"Duration: (\d+):(\d+):([\d.]+)", text)
+    if not found:
+        return 0.0
+    h, m, sec = found.groups()
+    return int(h) * 3600 + int(m) * 60 + float(sec)
+
+
 def output_size(shape, quality, stats):
     short = int(quality)
     if shape == "auto":
@@ -271,6 +284,8 @@ def render_video(paths, settings, audio, out, progress, stop):
     moods = plan_moods(stats, settings["mood"])
     secs = [MOODS[m][9] for m in moods]
     wanted = sum(secs) if settings["length"] == "auto" else float(settings["length"])
+    if audio and settings["music"] == "full":
+        wanted = audio_seconds(audio) or wanted      # overrides the length option
     wanted = min(wanted, MAX_VIDEO_DURATION)
     counts = [max(int(fps * 0.6), round(s * wanted / sum(secs) * fps)) for s in secs]
     total = sum(counts)
@@ -283,7 +298,8 @@ def render_video(paths, settings, audio, out, progress, stop):
     if audio:
         cmd += ["-stream_loop", "-1", "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
                 "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
-                "-af", f"afade=t=in:d=1,afade=t=out:st={max(0, duration - 2):.2f}:d=2"]
+                "-af", f"volume={int(settings['volume']) / 100},alimiter=limit=0.95:level=0,"
+                       f"afade=t=in:d=1,afade=t=out:st={max(0, duration - 2):.2f}:d=2"]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
             "-threads", "1", "-movflags", "+faststart", out]
 
@@ -490,7 +506,7 @@ def register_image_video_handlers(bot, skip_document=lambda user_id: False):
         s = sessions.get(user_id)
         if not s:
             if kind == "audio":
-                return await message.reply("Send your images first, then the music.")
+                return  # not making a video: leave the audio for /acomp
             s = sessions[user_id] = new_session(user_id, message.chat.id)
             s["watcher"] = asyncio.create_task(watch(bot, user_id))
         if s["state"] == "rendering":
@@ -558,7 +574,7 @@ def register_image_video_handlers(bot, skip_document=lambda user_id: False):
                 for key, choices in OPTIONS.items():
                     for value, _label in choices:
                         alias = {"fps": value + "fps", "quality": value + "p",
-                                 "length": value + "s"}.get(key, value)
+                                 "length": value + "s", "volume": value + "%"}.get(key, value)
                         if word == alias and value != "auto":
                             s["settings"][key], changed = value, True
             if changed:
