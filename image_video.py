@@ -1,1030 +1,597 @@
+"""Images (or a ZIP) + optional music -> edited MP4. Tuned for small servers."""
+import asyncio
+import gc
+import logging
+import math
 import os
 import re
 import shutil
-import zipfile
+import subprocess
 import tempfile
-import asyncio
-import queue
+import threading
 import time
-import logging
-import math
-import random
+import zipfile
 from pathlib import Path
 
 import cv2
+import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageOps
 from pyrogram import filters
-from pyrogram.handlers import MessageHandler
+from pyrogram.handlers import CallbackQueryHandler, MessageHandler
+from pyrogram.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup
 
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%S",
-)
 log = logging.getLogger("image_video")
-
+cv2.setNumThreads(1)
 
 # ---------------- CONFIG ----------------
-
 MAX_IMAGES = 300
 MAX_ZIP_SIZE = 100 * 1024 * 1024
 MAX_EXTRACTED_SIZE = 500 * 1024 * 1024
-MAX_IMAGE_PIXELS = 40_000_000
-
-WIDTH = 1280
-HEIGHT = 720
-FPS = 15
-
-MIN_IMAGE_DURATION = 0.65
-DEFAULT_IMAGE_DURATION = 1.2
-MAX_VIDEO_DURATION = 600
-
-AUTO_FINISH_SILENCE = 10.0
-LITE_THRESHOLD = 30
-
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac"}
-
-WORK_DIR = "image_video_work"
-OUTPUT_DIR = "output"
+MAX_AUDIO_SIZE = 30 * 1024 * 1024
+MAX_PIXELS = 40_000_000
+MAX_VIDEO_DURATION = int(os.environ.get("IV_MAX_SECONDS", 300))
+MENU_AFTER = 8        # seconds of silence before showing the options
+AUTO_RENDER = 60      # seconds of silence on the menu before rendering anyway
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+AUDIO_EXT = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac"}
+WORK_DIR, OUTPUT_DIR = "image_video_work", "output"
 
 sessions = {}
+_render_slot = asyncio.Semaphore(1)   # one render at a time (512 MB RAM)
+
+# option -> list of (value, label)
+OPTIONS = {
+    "mood": [("auto", "🤖 Auto"), ("mix", "💞 Auto + Romantic"), ("romantic", "❤️ Romantic"),
+             ("cinematic", "🎬 Cinematic"), ("dreamy", "☁️ Dreamy"), ("golden", "🌅 Golden"),
+             ("cool", "❄️ Cool"), ("vintage", "📼 Vintage"), ("vivid", "🌈 Vivid"),
+             ("noir", "🖤 Noir"), ("energetic", "⚡ Energetic"), ("calm", "🍃 Calm")],
+    "shape": [("auto", "Auto shape"), ("16:9", "16:9"), ("9:16", "9:16"), ("1:1", "1:1")],
+    "quality": [("480", "480p (fast)"), ("720", "720p (slow)")],
+    "fps": [("15", "15 fps"), ("24", "24 fps"), ("30", "30 fps")],
+    "length": [("auto", "Auto length"), ("15", "15s"), ("30", "30s"), ("60", "60s"), ("120", "2 min")],
+}
+DEFAULTS = {"mood": "auto", "shape": "auto", "quality": "480", "fps": "24", "length": "auto"}
+
+# mood: (B,G,R gain), saturation, contrast, lift, vignette, grain, glow, transitions, motions, sec
+MOODS = {
+    "romantic":  ((.96, .99, 1.10), 1.05, .97, 8, .30, 0, .25, ["fade", "circle", "blur"], ["in", "left"], 2.6),
+    "cinematic": ((1.06, 1.0, 1.04), .95, 1.10, -4, .35, 4, .08, ["fade", "black", "wipe"], ["in", "out", "right"], 2.4),
+    "dreamy":    ((1.04, 1.0, 1.03), .95, .92, 16, .15, 0, .40, ["blur", "fade"], ["in", "up"], 2.8),
+    "golden":    ((.88, 1.02, 1.12), 1.12, 1.03, 4, .22, 0, .18, ["fade", "wipe"], ["right", "out"], 2.3),
+    "cool":      ((1.12, 1.01, .92), 1.0, 1.05, 0, .22, 0, .08, ["slide", "fade"], ["left", "out"], 2.2),
+    "vintage":   ((.88, 1.0, 1.08), .70, .93, 14, .45, 9, 0, ["black", "fade"], ["out", "right"], 2.5),
+    "vivid":     ((1.0, 1.02, 1.04), 1.35, 1.10, 0, .12, 0, 0, ["slide", "zoom", "wipe"], ["in", "left"], 1.8),
+    "noir":      ((1.0, 1.0, 1.0), 0.0, 1.22, -8, .50, 7, 0, ["black", "fade"], ["in", "out"], 2.5),
+    "energetic": ((1.02, 1.0, 1.05), 1.25, 1.12, 0, .15, 0, 0, ["flash", "zoom", "glitch", "slide"], ["punch", "left", "right"], 1.2),
+    "calm":      ((1.02, 1.02, .98), .92, .96, 8, .15, 0, .10, ["fade"], ["left", "right", "up"], 3.0),
+}
 
 
-# ---------------- HELPERS ----------------
-
-def natural_sort_key(value):
-    return [int(p) if p.isdigit() else p.lower()
-            for p in re.split(r"(\d+)", str(value))]
+class Cancelled(Exception):
+    pass
 
 
-def _has_transparency(path):
-    try:
-        if Path(path).suffix.lower() != ".png":
-            return False
-        with Image.open(path) as im:
-            if im.mode not in ("RGBA", "LA"):
-                return False
-            alpha = np.array(im.convert("RGBA").split()[-1])
-            return float((alpha < 32).mean()) > 0.05
-    except Exception as error:
-        log.warning("logo detect failed %s: %s", path, error)
-        return False
+def natural_key(v):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(v))]
 
 
-def prepare_image(source, destination):
-    with Image.open(source) as image:
-        if image.width * image.height > MAX_IMAGE_PIXELS:
+# ---------------- IMAGE LOADING AND ANALYSIS ----------------
+def load_image(path, limit=1600):
+    with Image.open(path) as im:
+        if im.width * im.height > MAX_PIXELS:
             raise ValueError("Image resolution too large.")
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        target = WIDTH / HEIGHT
-        current = image.width / image.height
-        if current > target:
-            nw = max(1, int(image.height * target))
-            left = (image.width - nw) // 2
-            image = image.crop((left, 0, left + nw, image.height))
-        else:
-            nh = max(1, int(image.width / target))
-            top = (image.height - nh) // 2
-            image = image.crop((0, top, image.width, top + nh))
-        image = image.resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
-        image.save(destination, "JPEG", quality=88, optimize=False)
+        im.draft("RGB", (limit, limit))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((limit, limit))
+        return cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
 
 
-def _analyze_image(path):
-    try:
-        with Image.open(path) as im:
-            im = im.convert("RGB")
-            im.thumbnail((256, 256))
-            arr = np.asarray(im, dtype=np.float32) / 255.0
-    except Exception:
-        return {"brightness": 0.5, "saturation": 0.3, "warmth": 0.0,
-                "edge": 0.1, "portrait": False}
-    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
-    brightness = float(arr.mean())
-    max_c, min_c = arr.max(axis=-1), arr.min(axis=-1)
-    sat = float(np.where(max_c > 0, (max_c - min_c) / (max_c + 1e-6), 0).mean())
-    warmth = float((r - b).mean())
-    gray = arr.mean(axis=-1)
-    edge = float(np.abs(np.diff(gray, axis=1)).mean()
-                 + np.abs(np.diff(gray, axis=0)).mean())
-    return {"brightness": brightness, "saturation": sat,
-            "warmth": warmth, "edge": edge, "portrait": im.height > im.width}
+def analyze(img, detector):
+    small = cv2.resize(img, (320, max(1, int(320 * img.shape[0] / img.shape[1]))))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
+    cv2.normalize(hist, hist)
+    faces = [] if detector.empty() else detector.detectMultiScale(gray, 1.15, 5, minSize=(24, 24))
+    focus, close = (0.5, 0.45), False
+    if len(faces):
+        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+        focus = ((x + w / 2) / small.shape[1], (y + h / 2) / small.shape[0])
+        close = w * h / gray.size > 0.08
+    return {"bright": gray.mean() / 255, "sat": hsv[..., 1].mean() / 255,
+            "warm": (float(small[..., 2].mean()) - float(small[..., 0].mean())) / 255,
+            "detail": cv2.Laplacian(gray, cv2.CV_32F).var(), "hist": hist,
+            "focus": focus, "close": close, "portrait": img.shape[0] > img.shape[1]}
 
 
-def _choose_mood(stats_list):
-    if not stats_list:
-        return "cinematic"
-    n = len(stats_list)
-    avg_sat = sum(s["saturation"] for s in stats_list) / n
-    avg_warm = sum(s["warmth"] for s in stats_list) / n
-    avg_edge = sum(s["edge"] for s in stats_list) / n
-    portrait = sum(1 for s in stats_list if s["portrait"]) / n
-    if avg_sat < 0.15:
-        return "mono"
-    if avg_warm > 0.03 and avg_sat > 0.25 and portrait > 0.5:
+def guess_mood(s):
+    if s["sat"] < 0.12:
+        return "noir"
+    if s["close"]:
         return "romantic"
-    if avg_edge > 0.09:
-        return "clean"
-    return "cinematic"
+    if s["bright"] < 0.30:
+        return "cinematic"
+    if s["warm"] > 0.12:
+        return "golden"
+    if s["warm"] < -0.05:
+        return "cool"
+    if s["sat"] > 0.50:
+        return "vivid"
+    if s["bright"] > 0.68:
+        return "dreamy"
+    return "calm" if s["detail"] < 200 else "cinematic"
 
 
-def _effect_for(stats, index):
-    """Auto-pick a per-image motion effect from content stats."""
-    if stats["portrait"]:
-        candidates = ["ken_burns_pro", "pulse", "zoom_in", "zoom_out"]
-    else:
-        candidates = ["ken_burns_pro", "pan_left", "pan_right",
-                      "zoom_in", "zoom_out", "pulse"]
-    if stats["brightness"] < 0.25:
-        candidates = ["zoom_in"] + [c for c in candidates if c != "zoom_in"]
-    elif stats["brightness"] > 0.8:
-        candidates = ["zoom_out"] + [c for c in candidates if c != "zoom_out"]
-    return candidates[index % len(candidates)]
-
-
-def _transition_for(index, prev, nxt):
-    """Auto-pick a transition. Includes new CapCut-style transitions."""
-    base = ["crossfade", "slide", "circle_reveal", "glitch",
-            "flash", "zoom_blur"]
-    if prev and nxt and prev["edge"] > 0.09 and nxt["edge"] > 0.09:
-        return "crossfade"
-    return base[index % len(base)]
-
-
-def _frame_overlays_for(mood, stats, index, lite):
-    """Auto-pick per-frame post overlays. Returns a set of names."""
-    overlays = set()
-
-    if mood == "romantic":
-        overlays.update({"bloom", "film_grain", "warm_vignette"})
-        if not lite:
-            overlays.add("particles")
-    elif mood == "cinematic":
-        overlays.update({"letterbox", "film_grain", "bloom"})
-        if not lite:
-            overlays.add("light_leak")
-    elif mood == "mono":
-        overlays.update({"film_grain", "heavy_vignette"})
-    elif mood == "clean":
-        if not lite:
-            overlays.add("light_leak")
-
-    # Add chromatic aberration on very busy frames.
-    if stats["edge"] > 0.12 and not lite:
-        overlays.add("chromatic")
-
-    # Subtle shake on a few images for energy.
-    if index % 5 == 3 and not lite:
-        overlays.add("shake")
-
-    return overlays
-
-
-# ---------------- DOWNLOAD ----------------
-
-async def safe_download(message, path, retries=2):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    last_error = None
-    for attempt in range(retries + 1):
-        try:
-            log.info("download start msg=%s target=%s attempt=%s",
-                     getattr(message, "id", "?"), path, attempt + 1)
-            result = await message.download(file_name=path)
-            if result and os.path.exists(result):
-                log.info("download ok msg=%s path=%s size=%s",
-                         getattr(message, "id", "?"), result,
-                         os.path.getsize(result))
-                return result
-            last_error = "no file"
-        except FileNotFoundError as error:
-            last_error = error
-            log.warning("download temp vanished msg=%s attempt=%s err=%s",
-                        getattr(message, "id", "?"), attempt + 1, error)
-        except Exception as error:  # noqa: BLE001
-            last_error = error
-            log.warning("download error msg=%s attempt=%s err=%s",
-                        getattr(message, "id", "?"), attempt + 1, error)
-        await asyncio.sleep(0.5 * (attempt + 1))
-    log.error("download failed msg=%s path=%s err=%s",
-              getattr(message, "id", "?"), path, last_error)
-    return None
-
-
-# ---------------- ZIP ----------------
-
-def count_zip_images(zip_path):
-    try:
-        with zipfile.ZipFile(zip_path) as archive:
-            count = 0
-            for info in archive.infolist():
-                if info.is_dir():
-                    continue
-                filename = info.filename.replace("\\", "/")
-                parts = Path(filename).parts
-                if filename.startswith("/") or ".." in parts:
-                    continue
-                if Path(filename).suffix.lower() not in IMAGE_EXTENSIONS:
-                    continue
-                count += 1
-            return count
-    except Exception as error:
-        log.warning("zip count failed %s: %s", zip_path, error)
-        return 0
-
-
-def extract_zip(zip_path, work):
-    log.info("zip extract start path=%s", zip_path)
-    if os.path.getsize(zip_path) > MAX_ZIP_SIZE:
-        raise ValueError("ZIP exceeds 100 MB limit.")
-    extracted, total_size = [], 0
-    with zipfile.ZipFile(zip_path) as archive:
-        members = []
-        for info in archive.infolist():
-            if info.is_dir():
-                continue
-            filename = info.filename.replace("\\", "/")
-            parts = Path(filename).parts
-            if filename.startswith("/") or ".." in parts:
-                continue
-            if Path(filename).suffix.lower() not in IMAGE_EXTENSIONS:
-                continue
-            members.append(info)
-        members.sort(key=lambda i: natural_sort_key(i.filename))
-        log.info("zip members=%s", len(members))
-        if len(members) > MAX_IMAGES:
-            raise ValueError(f"Maximum {MAX_IMAGES} images allowed.")
-        for index, info in enumerate(members):
-            total_size += info.file_size
-            if total_size > MAX_EXTRACTED_SIZE:
-                raise ValueError("Extracted images exceed 500 MB.")
-            extension = Path(info.filename).suffix.lower()
-            dest = os.path.join(work, f"source_{index:04d}{extension}")
-            written = 0
-            with archive.open(info) as source, open(dest, "wb") as output:
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > info.file_size or written > MAX_EXTRACTED_SIZE:
-                        raise ValueError("Invalid or oversized ZIP entry.")
-                    output.write(chunk)
-            extracted.append((info.filename, dest))
-    if not extracted:
-        raise ValueError("ZIP contains no supported images.")
-    return extracted
-
-
-# ---------------- PREPARE ----------------
-
-def prepare_images(session):
-    work = session["work"]
-    sources = []
-    if session.get("zip_path"):
-        sources.extend(extract_zip(session["zip_path"], work))
-    sources.extend(session["images"])
-    sources.sort(key=lambda i: natural_sort_key(i[0]))
-    log.info("prepare_images sources=%s", len(sources))
-    if not sources:
-        raise ValueError("No images uploaded.")
-    if len(sources) > MAX_IMAGES:
-        raise ValueError(f"Maximum {MAX_IMAGES} images allowed.")
-    prepared, stats_list, skipped = [], [], 0
-    for index, (filename, source) in enumerate(sources):
-        dest = os.path.join(work, f"image_{index:04d}.jpg")
-        try:
-            prepare_image(source, dest)
-            prepared.append(dest)
-            stats_list.append(_analyze_image(dest))
-        except Exception as error:
-            skipped += 1
-            log.warning("skip image [%s/%s] %s: %s",
-                        index + 1, len(sources), filename, error)
-    log.info("prepare_images done prepared=%s skipped=%s",
-             len(prepared), skipped)
-    if not prepared:
-        raise ValueError("No valid images found.")
-    return prepared, stats_list
-
-
-# ---------------- EFFECTS: MOTION ----------------
-
-def _crop_zoom(base, zoom, x_off, y_off):
-    cw = max(2, int(WIDTH / zoom))
-    ch = max(2, int(HEIGHT / zoom))
-    mx, my = max(0, WIDTH - cw), max(0, HEIGHT - ch)
-    x = max(0, min(int(mx * x_off), mx))
-    y = max(0, min(int(my * y_off), my))
-    return base[y:y + ch, x:x + cw]
-
-
-def _ken_burns_pro(frame_index, frame_count):
-    """Multi-keyframe smooth zoom+pan across 4 waypoints."""
-    p = frame_index / max(1, frame_count - 1)
-    # 4 keyframes: center → top-left-ish → bottom-right-ish → center
-    if p < 0.33:
-        t = p / 0.33
-        x_off = 0.5 - 0.15 * t
-        y_off = 0.5 - 0.10 * t
-        zoom = 1.02 + 0.04 * t
-    elif p < 0.66:
-        t = (p - 0.33) / 0.33
-        x_off = 0.35 + 0.30 * t
-        y_off = 0.40 + 0.20 * t
-        zoom = 1.06 - 0.02 * t
-    else:
-        t = (p - 0.66) / 0.34
-        x_off = 0.65 - 0.15 * t
-        y_off = 0.60 - 0.10 * t
-        zoom = 1.04 - 0.02 * t
-    return zoom, x_off, y_off
-
-
-def _motion_params(effect, frame_index, frame_count):
-    progress = frame_index / max(1, frame_count - 1)
-    if effect == "zoom_in":
-        return 1.0 + 0.07 * progress, 0.5, 0.5
-    if effect == "zoom_out":
-        return 1.07 - 0.07 * progress, 0.5, 0.5
-    if effect == "ken_burns_pro":
-        return _ken_burns_pro(frame_index, frame_count)
-    if effect == "pulse":
-        return 1.0 + 0.04 * math.sin(progress * math.pi * 2), 0.5, 0.5
-    if effect == "pan_left":
-        return 1.06, 1.0 - progress, 0.5
-    if effect == "pan_right":
-        return 1.06, progress, 0.5
-    if effect == "pan_up":
-        return 1.06, 0.5, progress
-    if effect == "pan_down":
-        return 1.06, 0.5, 1.0 - progress
-    return 1.0, 0.5, 0.5
-
-
-# ---------------- EFFECTS: FRAME OVERLAYS ----------------
-
-def _apply_mood_tint(frame, mood):
-    if mood == "romantic":
-        b, g, r = cv2.split(frame.astype(np.float32))
-        r = np.clip(r * 1.10 + 8, 0, 255)
-        b = np.clip(b * 0.95, 0, 255)
-        frame = cv2.merge([b, g, r]).astype(np.uint8)
-    elif mood == "cinematic":
-        b, g, r = cv2.split(frame.astype(np.float32))
-        r = np.clip(r * 1.05 + 4, 0, 255)
-        b = np.clip(b * 1.08 + 6, 0, 255)
-        frame = cv2.merge([b, g, r]).astype(np.uint8)
-    elif mood == "mono":
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    return frame
-
-
-def _apply_bloom(frame, strength=0.25):
-    blurred = cv2.GaussianBlur(frame, (0, 0), 8)
-    return cv2.addWeighted(frame, 1.0, blurred, strength, 0)
-
-
-def _apply_film_grain(frame, frame_index):
-    rng = np.random.default_rng(seed=frame_index)
-    noise = rng.normal(0, 8, frame.shape).astype(np.float32)
-    return np.clip(frame.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-
-
-def _apply_chromatic(frame, offset=2):
-    b, g, r = cv2.split(frame)
-    r = np.roll(r, offset, axis=1)
-    b = np.roll(b, -offset, axis=1)
-    return cv2.merge([b, g, r])
-
-
-def _apply_letterbox(frame, ratio=0.12):
-    h = frame.shape[0]
-    bar = int(h * ratio)
-    frame[:bar, :] = 0
-    frame[h - bar:, :] = 0
-    return frame
-
-
-def _apply_vignette(frame, strength):
-    h, w = frame.shape[:2]
-    y, x = np.ogrid[:h, :w]
-    r = np.sqrt((x - w / 2) ** 2 + (y - h / 2) ** 2)
-    mask = 1.0 - np.clip(r / (0.75 * max(w / 2, h / 2)), 0, 1) * strength
-    mask = np.dstack([mask] * 3)
-    return (frame.astype(np.float32) * mask).astype(np.uint8)
-
-
-def _apply_shake(frame, frame_index):
-    rng = random.Random(frame_index * 7)
-    dx = rng.randint(-3, 3)
-    dy = rng.randint(-3, 3)
-    M = np.float32([[1, 0, dx], [0, 1, dy]])
-    return cv2.warpAffine(frame, M, (frame.shape[1], frame.shape[0]),
-                          borderMode=cv2.BORDER_REPLICATE)
-
-
-def _apply_particles(frame, mood, frame_index):
-    h, w = frame.shape[:2]
-    overlay = np.zeros_like(frame)
-    rng = random.Random(1234 + frame_index // 4)
-    n = 22 if mood == "romantic" else 15
-    color = (180, 190, 255) if mood == "romantic" else (200, 220, 255)
-    for _ in range(n):
-        px, py = rng.randint(0, w - 1), rng.randint(0, h - 1)
-        cv2.circle(overlay, (px, py), rng.choice([2, 3, 4]), color, -1)
-    overlay = cv2.GaussianBlur(overlay, (0, 0), 2)
-    return cv2.addWeighted(frame, 1.0, overlay, 0.35, 0)
-
-
-def _apply_light_leak(frame, frame_index, frame_count):
-    h, w = frame.shape[:2]
-    progress = frame_index / max(1, frame_count - 1)
-    band_x = int((progress * 1.4 - 0.2) * w)
-    band_w = int(w * 0.25)
-    x0 = max(0, band_x - band_w // 2)
-    x1 = min(w, band_x + band_w // 2)
-    if x1 <= x0:
-        return frame
-    overlay = frame.copy()
-    gradient = np.zeros((h, x1 - x0, 3), dtype=np.uint8)
-    gradient[..., 2] = 60
-    gradient[..., 1] = 30
-    overlay[:, x0:x1] = cv2.add(overlay[:, x0:x1], gradient)
-    return cv2.addWeighted(frame, 0.9, overlay, 0.1, 0)
-
-
-def _apply_overlays(frame, overlays, mood, frame_index, frame_count):
-    if "shake" in overlays:
-        frame = _apply_shake(frame, frame_index)
-    if "chromatic" in overlays:
-        frame = _apply_chromatic(frame, offset=2)
-    if "bloom" in overlays:
-        frame = _apply_bloom(frame, strength=0.20)
-    if "letterbox" in overlays:
-        frame = _apply_letterbox(frame, ratio=0.12)
-    if "warm_vignette" in overlays:
-        frame = _apply_vignette(frame, 0.30)
-    elif "heavy_vignette" in overlays:
-        frame = _apply_vignette(frame, 0.55)
-    if "film_grain" in overlays:
-        frame = _apply_film_grain(frame, frame_index)
-    if "particles" in overlays:
-        frame = _apply_particles(frame, mood, frame_index)
-    if "light_leak" in overlays:
-        frame = _apply_light_leak(frame, frame_index, frame_count)
-    return frame
-
-
-# ---------------- EFFECTS: LOGO ----------------
-
-def _blend_logo(frame, logo, fi, fc, mode):
-    lh, lw = logo.shape[:2]
-    fh, fw = frame.shape[:2]
-    if mode == "intro":
-        progress = fi / max(1, fc - 1)
-        if progress < 0.15:
-            alpha = progress / 0.15
-        elif progress < 0.75:
-            alpha = 1.0
+def plan_moods(stats, choice):
+    """Similar neighbouring images form one scene and share a mood."""
+    if choice not in ("auto", "mix"):
+        return [choice] * len(stats)
+    scenes = [[0]]
+    for i in range(1, len(stats)):
+        same = cv2.compareHist(stats[i - 1]["hist"], stats[i]["hist"], cv2.HISTCMP_CORREL) > 0.55
+        if same:
+            scenes[-1].append(i)
         else:
-            alpha = max(0.0, 1.0 - (progress - 0.75) / 0.25)
-        scale = 0.35
-    else:
-        alpha, scale = 0.55, 0.14
-    tw = int(fw * scale)
-    th = max(1, int(lh * (tw / lw)))
-    if tw <= 0 or th <= 0 or tw >= fw or th >= fh:
-        return frame
-    resized = cv2.resize(logo, (tw, th), interpolation=cv2.INTER_AREA)
-    if mode == "intro":
-        x, y = (fw - tw) // 2, (fh - th) // 2
-    else:
-        m = int(fw * 0.02)
-        x, y = fw - tw - m, fh - th - m
-    roi = frame[y:y + th, x:x + tw]
-    if roi.shape[:2] != resized.shape[:2]:
-        return frame
-    bgr = resized[..., :3].astype(np.float32)
-    a = (resized[..., 3:4].astype(np.float32) / 255.0) * alpha
-    frame[y:y + th, x:x + tw] = (
-        bgr * a + roi.astype(np.float32) * (1 - a)
-    ).astype(np.uint8)
-    return frame
+            scenes.append([i])
+    moods = [""] * len(stats)
+    for n, scene in enumerate(scenes):
+        votes = [guess_mood(stats[i]) for i in scene]
+        mood = max(set(votes), key=votes.count)
+        if choice == "mix" and (n % 2 == 0 or any(stats[i]["close"] for i in scene)):
+            mood = "romantic"
+        for i in scene:
+            moods[i] = mood
+    return moods
 
 
-# ---------------- FRAME BUILDER ----------------
+# ---------------- LOOK AND MOTION ----------------
+def fit_canvas(img, w, h):
+    """Fill the frame; if too much would be cut, use a blurred background."""
+    ih, iw = img.shape[:2]
+    cover, contain = max(w / iw, h / ih), min(w / iw, h / ih)
 
-def _make_frame(base, effect, fi, fc, mood, overlays,
-                logo=None, logo_phase=None):
-    progress = fi / max(1, fc - 1)
-    zoom, xo, yo = _motion_params(effect, fi, fc)
-    zoom = max(1.0, zoom)
-    cropped = _crop_zoom(base, zoom, xo, yo)
-    if cropped.size == 0:
-        cropped = base
-    frame = cv2.resize(cropped, (WIDTH, HEIGHT), interpolation=cv2.INTER_LINEAR)
+    def fill():
+        big = cv2.resize(img, (max(w, round(iw * cover)), max(h, round(ih * cover))))
+        y, x = (big.shape[0] - h) // 2, (big.shape[1] - w) // 2
+        return big[y:y + h, x:x + w].copy()
 
-    fade_n = max(1, int(FPS * 0.16))
-    alpha = min(1.0, (fi + 1) / fade_n, 1.0, (fc - fi) / fade_n)
-    if alpha < 1.0:
-        frame = cv2.convertScaleAbs(frame, alpha=alpha, beta=0)
-
-    frame = _apply_mood_tint(frame, mood)
-    frame = _apply_overlays(frame, overlays, mood, fi, fc)
-
-    if logo is not None and logo_phase == "intro":
-        frame = _blend_logo(frame, logo, fi, fc, "intro")
-    elif logo is not None and logo_phase == "corner":
-        frame = _blend_logo(frame, logo, fi, fc, "corner")
-    return frame
+    if contain / cover > 0.72:
+        return fill()
+    bg = cv2.resize(cv2.GaussianBlur(cv2.resize(fill(), (w // 8, h // 8)), (0, 0), 4), (w, h))
+    bg = cv2.convertScaleAbs(bg, alpha=0.6)
+    fg = cv2.resize(img, (round(iw * contain), round(ih * contain)), interpolation=cv2.INTER_AREA)
+    y, x = (h - fg.shape[0]) // 2, (w - fg.shape[1]) // 2
+    bg[y:y + fg.shape[0], x:x + fg.shape[1]] = fg
+    return bg
 
 
-# ---------------- TRANSITIONS ----------------
+def grade(img, mood):
+    """Colour, glow and vignette are applied once per image to save CPU."""
+    gain, sat, con, lift, vig, _, glow = MOODS[mood][:7]
+    gray = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    img = cv2.addWeighted(img, sat, gray, 1 - sat, 0)
+    x = np.arange(256, dtype=np.float32)
+    lut = np.dstack([np.clip(((x - 128) * con + 128 + lift) * g, 0, 255) for g in gain])
+    img = cv2.LUT(img, lut.astype(np.uint8))
+    h, w = img.shape[:2]
+    if glow:
+        soft = cv2.GaussianBlur(cv2.resize(img, (w // 4, h // 4)), (0, 0), 3)
+        soft = cv2.resize(soft, (w, h))
+        screen = 255 - cv2.multiply(255 - img, 255 - soft, scale=1 / 255)
+        img = cv2.addWeighted(img, 1 - glow, screen, glow, 0)
+    yy, xx = np.ogrid[-1:1:h * 1j, -1:1:w * 1j]
+    mask = (1 - vig * np.clip((xx ** 2 + yy ** 2) / 2, 0, 1)).astype(np.float32)
+    return cv2.multiply(img, cv2.merge([mask] * 3), dtype=cv2.CV_8U)
 
-def _crossfade(a, b, t):
-    return cv2.addWeighted(a, 1 - t, b, t, 0)
+
+def motion_frame(img, move, p, focus):
+    """p runs 0..1. Sub-pixel warp keeps zoom and pan smooth."""
+    h, w = img.shape[:2]
+    e = p * p * (3 - 2 * p)
+    fx, fy = (min(0.65, max(0.35, f)) for f in focus)
+    zoom, cx, cy = 1.10, 0.5, 0.5
+    if move == "in":
+        zoom, cx, cy = 1.0 + 0.12 * e, 0.5 + (fx - 0.5) * e, 0.5 + (fy - 0.5) * e
+    elif move == "out":
+        zoom, cx, cy = 1.12 - 0.12 * e, fx + (0.5 - fx) * e, fy + (0.5 - fy) * e
+    elif move == "punch":
+        zoom = 1.0 + 0.14 * (1 - (1 - p) ** 4)
+    elif move == "left":
+        cx = 0.55 - 0.10 * e
+    elif move == "right":
+        cx = 0.45 + 0.10 * e
+    elif move == "up":
+        cy = 0.55 - 0.10 * e
+    half_w, half_h = w / (2 * zoom), h / (2 * zoom)
+    x = min(max(cx * w, half_w), w - half_w) - half_w
+    y = min(max(cy * h, half_h), h - half_h) - half_h
+    m = np.float32([[zoom, 0, -x * zoom], [0, zoom, -y * zoom]])
+    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
-def _slide(a, b, t):
-    w = a.shape[1]
-    shift = int(w * t)
-    out = a.copy()
-    out[:, :w - shift] = a[:, shift:]
-    out[:, w - shift:] = b[:, :shift]
-    return out
-
-
-def _circle_reveal(a, b, t):
+def transition(a, b, name, t):
     h, w = a.shape[:2]
-    mask = np.zeros((h, w), dtype=np.uint8)
-    radius = int(math.sqrt((w / 2) ** 2 + (h / 2) ** 2) * t)
-    cv2.circle(mask, (w // 2, h // 2), max(1, radius), 255, -1)
-    m3 = cv2.merge([mask, mask, mask]).astype(np.float32) / 255.0
-    return (b.astype(np.float32) * m3 + a.astype(np.float32) * (1 - m3)).astype(np.uint8)
-
-
-def _zoom_blur(a, b, t):
-    strength = 1.0 + 0.2 * math.sin(t * math.pi)
-    zoomed = cv2.resize(b, None, fx=strength, fy=strength,
-                        interpolation=cv2.INTER_LINEAR)
-    y0 = (zoomed.shape[0] - HEIGHT) // 2
-    x0 = (zoomed.shape[1] - WIDTH) // 2
-    zoomed = zoomed[y0:y0 + HEIGHT, x0:x0 + WIDTH]
-    if zoomed.shape[:2] != a.shape[:2]:
-        zoomed = cv2.resize(zoomed, (WIDTH, HEIGHT))
-    return _crossfade(a, zoomed, t)
-
-
-def _glitch(a, b, t):
-    """RGB split + horizontal slice offset during transition."""
-    if t < 0.5:
-        frame = a.copy()
-        intensity = int(20 * t * 2)
-    else:
-        frame = b.copy()
-        intensity = int(20 * (1 - t) * 2)
-    if intensity > 0:
-        rng = random.Random(int(t * 1000))
-        slices = 6
-        h = frame.shape[0]
-        for _ in range(slices):
-            y0 = rng.randint(0, h - 1)
-            y1 = min(h, y0 + rng.randint(10, 60))
-            dx = rng.randint(-intensity, intensity)
-            frame[y0:y1, :] = np.roll(frame[y0:y1, :], dx, axis=1)
-        b_ch, g_ch, r_ch = cv2.split(frame)
-        r_ch = np.roll(r_ch, intensity // 2, axis=1)
-        b_ch = np.roll(b_ch, -intensity // 2, axis=1)
-        frame = cv2.merge([b_ch, g_ch, r_ch])
-    blend = _crossfade(a, b, t)
-    return cv2.addWeighted(blend, 0.6, frame, 0.4, 0)
-
-
-def _flash(a, b, t):
-    """White flash in the middle of the transition."""
-    if t < 0.4:
-        return _crossfade(a, b, t * 0.5)
-    if t < 0.6:
-        flash_amount = 1.0 - abs(t - 0.5) * 5
-        base = _crossfade(a, b, 0.5)
-        white = np.full_like(base, 255)
-        return cv2.addWeighted(base, 1 - flash_amount, white, flash_amount, 0)
-    return _crossfade(a, b, 0.5 + (t - 0.6) * 1.25)
-
-
-def _apply_transition(a, b, name, t):
+    mix = lambda: cv2.addWeighted(a, 1 - t, b, t, 0)
+    s = int(w * t * t * (3 - 2 * t))
     if name == "slide":
-        return _slide(a, b, t)
-    if name == "circle_reveal":
-        return _circle_reveal(a, b, t)
-    if name == "zoom_blur":
-        return _zoom_blur(a, b, t)
-    if name == "glitch":
-        return _glitch(a, b, t)
+        return np.hstack((a[:, s:], b[:, :s]))
+    if name == "wipe":
+        out = a.copy()
+        out[:, :s] = b[:, :s]
+        return out
+    if name == "circle":
+        mask = np.zeros((h, w), np.uint8)
+        cv2.circle(mask, (w // 2, h // 2), int(math.hypot(w, h) / 2 * t) + 1, 255, -1)
+        return np.where(mask[..., None] > 0, b, a)
+    if name == "black":
+        return cv2.convertScaleAbs(a if t < .5 else b, alpha=abs(1 - 2 * t))
     if name == "flash":
-        return _flash(a, b, t)
-    return _crossfade(a, b, t)
+        k = 1 - abs(1 - 2 * t)
+        return cv2.addWeighted(a if t < .5 else b, 1 - k, np.full_like(a, 255), k, 0)
+    if name == "blur":
+        k = 1 + 2 * int(12 * math.sin(math.pi * t))
+        return cv2.blur(mix(), (k, k))
+    if name == "zoom":
+        return cv2.addWeighted(a, 1 - t, motion_frame(b, "out", t, (.5, .5)), t, 0)
+    if name == "glitch":
+        out = (a if t < .5 else b).copy()
+        out[..., 2] = np.roll(out[..., 2], int(18 * math.sin(math.pi * t)), axis=1)
+        for y in range(int(t * 97) % 40, h, 70):
+            out[y:y + 14] = np.roll(out[y:y + 14], int(30 * math.sin(math.pi * t)), axis=1)
+        return out
+    return mix()
 
 
 # ---------------- RENDER ----------------
+def output_size(shape, quality, stats):
+    short = int(quality)
+    if shape == "auto":
+        shape = "9:16" if sum(s["portrait"] for s in stats) > len(stats) / 2 else "16:9"
+    long = {480: 854, 720: 1280}[short]
+    return {"16:9": (long, short), "9:16": (short, long), "1:1": (short, short)}[shape]
 
-def render_video(images, stats_list, output_path, total_seconds,
-                 mood="cinematic", lite=False, logo_path=None,
-                 progress_callback=None):
-    count = len(images)
-    log.info("render start images=%s target=%.1fs mood=%s lite=%s",
-             count, total_seconds, mood, lite)
-    if count == 0:
-        raise ValueError("No images to render.")
-    per = max(MIN_IMAGE_DURATION, float(total_seconds) / count)
-    fpi = max(2, round(per * FPS))
-    actual = (fpi * count) / FPS
-    log.info("render plan per=%.2fs fpi=%s actual=%.1fs", per, fpi, actual)
-    if actual > MAX_VIDEO_DURATION:
-        raise ValueError("Video exceeds 10-minute limit.")
 
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    writer = cv2.VideoWriter(output_path,
-                             cv2.VideoWriter_fourcc(*"mp4v"),
-                             FPS, (WIDTH, HEIGHT))
-    if not writer.isOpened():
-        writer.release()
-        raise RuntimeError("OpenCV could not open MP4 writer.")
+def render_video(paths, settings, audio, out, progress, stop):
+    detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    valid, stats = [], []
+    for path in paths:
+        if stop.is_set():
+            raise Cancelled()
+        try:
+            stats.append(analyze(load_image(path, 640), detector))
+            valid.append(path)
+        except Exception as error:
+            log.warning("skip %s: %s", path, error)
+    if not valid:
+        raise ValueError("No valid images found.")
 
-    logo = None
-    if logo_path and os.path.exists(logo_path):
-        logo = cv2.imread(logo_path, cv2.IMREAD_UNCHANGED)
-        if logo is not None and (logo.ndim < 3 or logo.shape[2] != 4):
-            log.warning("logo missing alpha; ignoring")
-            logo = None
+    fps = int(settings["fps"])
+    w, h = output_size(settings["shape"], settings["quality"], stats)
+    moods = plan_moods(stats, settings["mood"])
+    secs = [MOODS[m][9] for m in moods]
+    wanted = sum(secs) if settings["length"] == "auto" else float(settings["length"])
+    wanted = min(wanted, MAX_VIDEO_DURATION)
+    counts = [max(int(fps * 0.6), round(s * wanted / sum(secs) * fps)) for s in secs]
+    total = sum(counts)
+    duration = total / fps
+    if duration > MAX_VIDEO_DURATION + 1:
+        raise ValueError("Too many images for the time limit. Send fewer.")
 
-    trans_frames = max(2, int(FPS * 0.28))
-    total_frames = fpi * count
-    completed = 0
-    last_pct = -1
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0"]
+    if audio:
+        cmd += ["-stream_loop", "-1", "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
+                "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
+                "-af", f"afade=t=in:d=1,afade=t=out:st={max(0, duration - 2):.2f}:d=2"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-threads", "1", "-movflags", "+faststart", out]
 
-    try:
-        prev_last, prev_stats = None, None
-        for i, path in enumerate(images):
-            base = cv2.imread(path, cv2.IMREAD_COLOR)
-            if base is None:
-                log.warning("skip unreadable %s", path)
-                continue
-            if base.shape[1] != WIDTH or base.shape[0] != HEIGHT:
-                base = cv2.resize(base, (WIDTH, HEIGHT),
-                                  interpolation=cv2.INTER_AREA)
-            stats = stats_list[i] if i < len(stats_list) else {
-                "brightness": 0.5, "saturation": 0.3, "warmth": 0.0,
-                "edge": 0.1, "portrait": False}
-            effect = _effect_for(stats, i)
-            transition = _transition_for(i, prev_stats, stats)
-            overlays = _frame_overlays_for(mood, stats, i, lite)
-            log.info("image [%s/%s] effect=%s transition=%s overlays=%s",
-                     i + 1, count, effect, transition, sorted(overlays))
-
-            buf = []
-            for fi in range(fpi):
-                phase = None
-                if logo is not None:
-                    phase = "intro" if i == 0 else "corner"
-                buf.append(_make_frame(
-                    base, effect, fi, fpi, mood, overlays, logo, phase))
-
-            if prev_last is not None and len(buf) >= trans_frames:
-                for ti in range(trans_frames):
-                    t = (ti + 1) / (trans_frames + 1)
-                    writer.write(_apply_transition(prev_last, buf[ti], transition, t))
-                    completed += 1
-                start = trans_frames
-            else:
-                start = 0
-            for frame in buf[start:]:
-                writer.write(frame)
-                completed += 1
-            prev_last = buf[-1] if buf else None
-            prev_stats = stats
-
-            if progress_callback:
-                pct = int((completed / max(1, total_frames)) * 100)
-                if pct >= last_pct + 5 or pct == 100:
-                    last_pct = pct
-                    progress_callback(pct, i + 1, count)
-            del base
-    finally:
-        writer.release()
-
-    size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
-    log.info("render done path=%s size=%s duration=%.1fs", output_path, size, actual)
-    if size < 1024:
-        raise RuntimeError("Video rendering failed: output file is empty.")
-    return actual
+    noise = np.random.default_rng(1)
+    grain = [noise.normal(128, 1, (h, w)).astype(np.float32) - 128 for _ in range(4)]
+    done, last, last_pct = 0, None, -5
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors)
+        try:
+            for i, path in enumerate(valid):
+                mood = moods[i]
+                trans, moves = MOODS[mood][7], MOODS[mood][8]
+                strength = MOODS[mood][5]
+                base = grade(fit_canvas(load_image(path), w, h), mood)
+                move = "in" if stats[i]["close"] else moves[i % len(moves)]
+                name = trans[i % len(trans)]
+                overlap = min(counts[i] // 3, int(fps * (0.25 if mood == "energetic" else 0.55)))
+                frame = None
+                for f in range(counts[i]):
+                    if stop.is_set():
+                        raise Cancelled()
+                    frame = motion_frame(base, move, f / max(1, counts[i] - 1), stats[i]["focus"])
+                    if strength:
+                        g = (grain[f % 4] * strength).astype(np.int16)
+                        frame = cv2.add(frame, cv2.merge([g, g, g]), dtype=cv2.CV_8U)
+                    shown = frame
+                    if last is not None and f < overlap:
+                        shown = transition(last, frame, name, (f + 1) / (overlap + 1))
+                    if done < fps // 2:                      # fade in
+                        shown = cv2.convertScaleAbs(shown, alpha=done / (fps // 2))
+                    if total - done <= fps // 2:             # fade out
+                        shown = cv2.convertScaleAbs(shown, alpha=(total - done - 1) / (fps // 2))
+                    proc.stdin.write(np.ascontiguousarray(shown).tobytes())
+                    done += 1
+                    pct = done * 100 // total
+                    if pct >= last_pct + 5:
+                        last_pct = pct
+                        progress(pct, i + 1, len(valid))
+                last = frame
+                del base
+                gc.collect()
+            proc.stdin.close()
+            if proc.wait() != 0:
+                errors.seek(0)
+                raise RuntimeError("Encoding failed: " + errors.read().decode(errors="ignore")[-300:])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    used = sorted(set(moods))
+    return duration, used, (w, h)
 
 
 # ---------------- SESSION ----------------
-
-def _new_session(user_id, chat_id):
+def new_session(user_id, chat_id):
     os.makedirs(WORK_DIR, exist_ok=True)
-    work = tempfile.mkdtemp(prefix=f"{user_id}_", dir=WORK_DIR)
-    return {
-        "work": work, "images": [], "zip_path": None, "logo_path": None,
-        "processing": False, "lock": asyncio.Lock(),
-        "last_activity": time.monotonic(), "chat_id": chat_id,
-        "state": "uploading", "watcher": None, "zip_image_count": None,
-    }
+    return {"work": tempfile.mkdtemp(prefix=f"{user_id}_", dir=WORK_DIR), "images": [],
+            "zip": None, "audio": None, "chat": chat_id, "settings": dict(DEFAULTS),
+            "state": "uploading", "menu": None, "last": time.monotonic(),
+            "lock": asyncio.Lock(), "stop": threading.Event(), "watcher": None}
 
 
-def _bump(session):
-    session["last_activity"] = time.monotonic()
+def close_session(user_id):
+    s = sessions.pop(user_id, None)
+    if s:
+        task = s["watcher"]
+        if task and task is not asyncio.current_task():
+            task.cancel()
+        shutil.rmtree(s["work"], ignore_errors=True)
 
 
-async def _ensure_session(bot, message):
-    user_id = message.from_user.id
-    session = sessions.get(user_id)
-    if session:
-        session["chat_id"] = message.chat.id
-        return session
-    session = _new_session(user_id, message.chat.id)
-    sessions[user_id] = session
-    log.info("session created user=%s work=%s", user_id, session["work"])
-    session["watcher"] = asyncio.create_task(_auto_finish_watcher(bot, user_id))
-    return session
+def image_count(s):
+    count = len(s["images"])
+    if s["zip"]:
+        with zipfile.ZipFile(s["zip"]) as z:
+            count += sum(Path(i.filename).suffix.lower() in IMAGE_EXT for i in z.infolist())
+    return count
 
 
-def _default_duration(count):
-    if count >= 40:
-        return 1.0
-    if count <= 5:
-        return 1.6
-    return DEFAULT_IMAGE_DURATION
+def collect_paths(s):
+    items, size = list(s["images"]), 0
+    if s["zip"]:
+        with zipfile.ZipFile(s["zip"]) as z:
+            members = [i for i in z.infolist()
+                       if not i.is_dir() and Path(i.filename).suffix.lower() in IMAGE_EXT]
+            if len(members) > MAX_IMAGES:
+                raise ValueError(f"Maximum {MAX_IMAGES} images.")
+            for n, info in enumerate(sorted(members, key=lambda i: natural_key(i.filename))):
+                size += info.file_size
+                if size > MAX_EXTRACTED_SIZE:
+                    raise ValueError("Extracted images exceed 500 MB.")
+                # our own file name, so ZIP paths cannot escape the folder
+                dest = os.path.join(s["work"], f"zip_{n:04d}{Path(info.filename).suffix.lower()}")
+                with z.open(info) as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                items.append((info.filename, dest))
+    return [p for _, p in sorted(items, key=lambda i: natural_key(i[0]))][:MAX_IMAGES]
 
 
-def _effective_image_count(session):
-    total = len(session["images"])
-    if session.get("zip_path"):
-        if session.get("zip_image_count") is None:
-            session["zip_image_count"] = count_zip_images(session["zip_path"])
-        total += session["zip_image_count"]
-    return total
+def keyboard(s):
+    cur = s["settings"]
+
+    def btn(key, value, label):
+        return Btn(("✅ " if cur[key] == value else "") + label, callback_data=f"iv:{key}:{value}")
+
+    rows = []
+    for key, choices in OPTIONS.items():
+        per_row = 3 if key in ("mood", "fps", "length") else 4
+        for n in range(0, len(choices), per_row):
+            rows.append([btn(key, v, l) for v, l in choices[n:n + per_row]])
+    rows.append([Btn("▶️ Create video", callback_data="iv:go:1"),
+                 Btn("✖ Cancel", callback_data="iv:cancel:1")])
+    return InlineKeyboardMarkup(rows)
 
 
-# ---------------- AUTO FINISH ----------------
-
-async def _auto_finish_watcher(bot, user_id):
-    try:
-        while True:
-            session = sessions.get(user_id)
-            if not session:
-                return
-            if session["state"] != "uploading" or session.get("processing"):
-                return
-            lock = session.get("lock")
-            if lock and lock.locked():
-                _bump(session)
-                await asyncio.sleep(1.0)
-                continue
-            idle = time.monotonic() - session["last_activity"]
-            has_any = bool(session["images"]) or bool(session.get("zip_path"))
-            if idle >= AUTO_FINISH_SILENCE and has_any:
-                log.info("auto-finish user=%s idle=%.1fs", user_id, idle)
-                await _start_render(bot, user_id)
-                return
-            await asyncio.sleep(1.0)
-    except asyncio.CancelledError:
-        return
-    except Exception as error:
-        log.exception("watcher error user=%s: %s", user_id, error)
+def menu_text(s):
+    music = "added ✅" if s["audio"] else "none (send an audio file to add it)"
+    return (f"🎞️ **{image_count(s)} images ready**\n🎵 Music: {music}\n\n"
+            "Choose options, or just tap **Create video**.\n"
+            f"Starts automatically after {AUTO_RENDER}s.")
 
 
-# ---------------- RENDER FLOW ----------------
-
-async def _start_render(bot, user_id):
-    session = sessions.get(user_id)
-    if not session or session.get("processing"):
-        return
-    if not (session["images"] or session.get("zip_path")):
-        return
-    session["state"] = "rendering"
-    async with session["lock"]:
-        session["processing"] = True
-
-    chat_id = session["chat_id"]
-    status = None
-    output = None
-    try:
-        status = await bot.send_message(chat_id, "🖼️ Preparing images...")
-        images, stats_list = await asyncio.to_thread(prepare_images, session)
-        count = len(images)
-        log.info("prepared user=%s count=%s", user_id, count)
-
-        per = _default_duration(count)
-        total = per * count
-        if total > MAX_VIDEO_DURATION:
-            per = max(MIN_IMAGE_DURATION, MAX_VIDEO_DURATION / count)
-            total = per * count
-
-        mood = _choose_mood(stats_list)
-        lite = count >= LITE_THRESHOLD
-
+async def show_menu(bot, s):
+    text, markup = menu_text(s), keyboard(s)
+    if s["menu"]:
         try:
-            await status.edit_text(
-                "✅ **Auto settings locked**\n\n"
-                f"📸 Images: {count}\n"
-                f"⏱️ Duration: {per:.2f}s each (total ~{int(total)}s)\n"
-                f"🎨 Mood: {mood}\n"
-                f"✨ Effects: all CapCut-style (auto)\n"
-                f"⚡ Lite mode: {'on' if lite else 'off'}\n\n"
-                "🎬 Rendering..."
-            )
+            await s["menu"].delete()
         except Exception:
             pass
+    s["menu"] = await bot.send_message(s["chat"], text, reply_markup=markup)
 
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        output = os.path.join(OUTPUT_DIR, f"image_video_{user_id}.mp4")
 
-        loop = asyncio.get_running_loop()
-        pq = queue.Queue()
+async def watch(bot, user_id):
+    while (s := sessions.get(user_id)) and s["state"] != "rendering":
+        await asyncio.sleep(1)
+        if s["lock"].locked():
+            s["last"] = time.monotonic()
+            continue
+        idle = time.monotonic() - s["last"]
+        has_images = s["images"] or s["zip"]
+        try:
+            if s["state"] == "uploading" and has_images and idle >= MENU_AFTER:
+                s["state"], s["last"] = "menu", time.monotonic()
+                await show_menu(bot, s)
+            elif s["state"] == "menu" and idle >= AUTO_RENDER:
+                await start_render(bot, user_id)
+            elif not has_images and idle >= 900:
+                close_session(user_id)
+        except Exception:
+            log.exception("watcher failed")
 
-        def report(pct, cur, tot):
-            loop.call_soon_threadsafe(pq.put_nowait, (pct, cur, tot))
 
-        rt = asyncio.create_task(asyncio.to_thread(
-            render_video, images, stats_list, output, total,
-            mood, lite, session.get("logo_path"), report))
-
-        last_edit = 0
-        last_pct = -1
-        while not rt.done():
-            try:
-                pct, cur, tot = await asyncio.wait_for(
-                    asyncio.to_thread(pq.get, True, 2.0), timeout=2.5)
-                now = time.monotonic()
-                if pct != last_pct and (now - last_edit >= 1.5 or pct == 100):
-                    bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
+async def start_render(bot, user_id):
+    s = sessions.get(user_id)
+    if not s or s["state"] == "rendering" or not (s["images"] or s["zip"]):
+        return
+    s["state"] = "rendering"
+    cancel = InlineKeyboardMarkup([[Btn("✖ Cancel", callback_data="iv:cancel:1")]])
+    out = os.path.join(s["work"], "video.mp4")
+    status = None
+    try:
+        status = await bot.send_message(s["chat"], "⏳ Waiting to render...", reply_markup=cancel)
+        async with _render_slot:
+            if s["stop"].is_set():
+                raise Cancelled()
+            await status.edit_text("🔍 Matching moods to your images...", reply_markup=cancel)
+            paths = await asyncio.to_thread(collect_paths, s)
+            state = {"p": (0, 0, len(paths))}
+            task = asyncio.create_task(asyncio.to_thread(
+                render_video, paths, s["settings"], s["audio"], out,
+                lambda *p: state.update(p=p), s["stop"]))
+            shown = 0
+            while not task.done():
+                await asyncio.wait([task], timeout=5)
+                pct, cur, tot = state["p"]
+                if pct > shown and not task.done():
+                    shown = pct
                     try:
                         await status.edit_text(
-                            "🎬 Rendering...\n\n"
-                            f"[{bar}] {pct}%\n"
-                            f"📸 Image: {cur}/{tot}\n"
-                            f"🎨 Mood: {mood} · ⚡ {'lite' if lite else 'full'}")
-                        last_pct, last_edit = pct, now
+                            f"🎬 Rendering {pct}%\n📸 {cur}/{tot}", reply_markup=cancel)
                     except Exception:
                         pass
-            except asyncio.TimeoutError:
-                continue
-            except queue.Empty:
-                continue
-
-        duration = await rt
-        log.info("render ready user=%s duration=%.1fs", user_id, duration)
-
+            duration, moods, (w, h) = await task
         await bot.send_video(
-            chat_id, output,
-            caption=(
-                "🎬 **Your video is ready!**\n\n"
-                f"📸 Images: {count}\n"
-                f"⏱️ Duration: {int(duration)}s\n"
-                f"🎨 Mood: {mood}\n"
-                f"✨ Effects: {count} × auto\n"
-                f"🎞️ {WIDTH}×{HEIGHT} · {FPS} FPS"),
-            supports_streaming=True,
-        )
-        try:
-            await status.edit_text("✅ Video created successfully!")
-        except Exception:
-            pass
-
+            s["chat"], out, supports_streaming=True, width=w, height=h, duration=int(duration),
+            caption=(f"🎬 **Your video is ready!**\n⏱️ {int(duration)}s · {w}×{h} · "
+                     f"{s['settings']['fps']} fps\n🎨 {', '.join(moods)}"))
+        await status.delete()
+    except Cancelled:
+        await status.edit_text("🛑 Cancelled.")
     except Exception as error:
-        log.exception("render failed user=%s: %s", user_id, error)
-        try:
-            if status:
-                await status.edit_text(f"❌ Render failed: {str(error)[:800]}")
-        except Exception:
-            pass
+        log.exception("render failed user=%s", user_id)
+        if status:
+            await status.edit_text(f"❌ Render failed: {str(error)[:500]}")
     finally:
-        session = sessions.pop(user_id, None)
-        if session:
-            t = session.get("watcher")
-            if t and not t.done():
-                t.cancel()
-            work = session.get("work")
-            if work and os.path.isdir(work):
-                shutil.rmtree(work, ignore_errors=True)
-        if output and os.path.exists(output):
-            try:
-                os.remove(output)
-            except OSError:
-                pass
+        close_session(user_id)
 
 
 # ---------------- HANDLERS ----------------
+def register_image_video_handlers(bot, skip_document=lambda user_id: False):
 
-def register_image_video_handlers(bot):
+    async def add_file(message, kind, ext, size=0):
+        user_id = message.from_user.id
+        s = sessions.get(user_id)
+        if not s:
+            if kind == "audio":
+                return await message.reply("Send your images first, then the music.")
+            s = sessions[user_id] = new_session(user_id, message.chat.id)
+            s["watcher"] = asyncio.create_task(watch(bot, user_id))
+        if s["state"] == "rendering":
+            return await message.reply("A video is rendering. Please wait.")
+        limit = {"audio": MAX_AUDIO_SIZE, "zip": MAX_ZIP_SIZE}.get(kind, 20 * 1024 * 1024)
+        if size > limit:
+            return await message.reply(f"File too large (max {limit // 1048576} MB).")
+        async with s["lock"]:
+            if kind == "image" and len(s["images"]) >= MAX_IMAGES:
+                return await message.reply(f"Maximum {MAX_IMAGES} images.")
+            path = os.path.abspath(os.path.join(s["work"], f"{kind}_{message.id}{ext}"))
+            try:
+                if not await message.download(file_name=path):
+                    raise RuntimeError("no file")
+                if kind == "zip":
+                    with zipfile.ZipFile(path):
+                        pass
+            except Exception:
+                log.exception("download failed")
+                return await message.reply("⚠️ Could not read that file, please resend.")
+            if kind == "image":
+                s["images"].append((f"{message.id:012d}{ext}", path))
+            else:
+                s[kind] = path
+            s["last"] = time.monotonic()
+        if kind == "audio":
+            await message.reply("🎵 Music added.")
+        if s["state"] == "menu" and (s["images"] or s["zip"]):
+            s["state"] = "uploading"   # menu is shown again with the new count
 
     async def on_photo(_, message):
-        if not message.from_user:
-            return
-        session = await _ensure_session(bot, message)
-        if session["state"] != "uploading" or session.get("processing"):
-            return
-        _bump(session)
-        async with session["lock"]:
-            if len(session["images"]) >= MAX_IMAGES:
-                return await message.reply(f"Maximum {MAX_IMAGES} images reached.")
-            filename = f"photo_{message.id}.jpg"
-            path = os.path.join(session["work"], filename)
-            result = await safe_download(message, path)
-            if not result:
-                return await message.reply("⚠️ Could not download, please resend.")
-            session["images"].append((filename, result))
-            _bump(session)
-            count = _effective_image_count(session)
-            await message.reply(
-                f"📥 {count} image(s) received "
-                f"(auto-render after {int(AUTO_FINISH_SILENCE)}s silence)")
+        if message.from_user:
+            await add_file(message, "image", ".jpg", message.photo.file_size or 0)
+
+    async def on_audio(_, message):
+        media = message.audio or message.voice
+        if message.from_user and media:
+            ext = Path(getattr(media, "file_name", None) or "a.ogg").suffix.lower()
+            await add_file(message, "audio", ext if ext in AUDIO_EXT else ".ogg", media.file_size or 0)
 
     async def on_document(_, message):
-        if not message.from_user or not message.document:
+        if not message.from_user or skip_document(message.from_user.id):
             return
-        session = await _ensure_session(bot, message)
-        if session["state"] != "uploading" or session.get("processing"):
-            return
-        _bump(session)
-        filename = message.document.file_name or "upload"
-        extension = Path(filename).suffix.lower()
-        file_size = message.document.file_size or 0
-        async with session["lock"]:
-            if extension in AUDIO_EXTENSIONS:
-                return await message.reply(
-                    "🎵 Background music is disabled in this build.")
-            if extension == ".zip":
-                if session["images"] or session.get("zip_path"):
-                    return await message.reply("Use one ZIP OR images.")
-                if file_size > MAX_ZIP_SIZE:
-                    return await message.reply("ZIP limit is 100 MB.")
-                path = os.path.join(session["work"], f"images_{message.id}.zip")
-                result = await safe_download(message, path)
-                if not result:
-                    return await message.reply("⚠️ ZIP download failed.")
-                session["zip_path"] = result
-                session["zip_image_count"] = count_zip_images(result)
-                _bump(session)
-                if session["zip_image_count"] == 0:
-                    return await message.reply(
-                        "⚠️ ZIP contains no supported images.")
-                return await message.reply(
-                    f"📦 ZIP received ({session['zip_image_count']} images). "
-                    f"Auto-render after {int(AUTO_FINISH_SILENCE)}s silence.")
-            if extension not in IMAGE_EXTENSIONS:
-                return
-            path = os.path.join(session["work"], f"document_{message.id}{extension}")
-            result = await safe_download(message, path)
-            if not result:
-                return await message.reply("⚠️ Download failed.")
-            if session.get("logo_path") is None and _has_transparency(result):
-                session["logo_path"] = result
-                _bump(session)
-                return await message.reply("🖼️ Logo detected and saved.")
-            if len(session["images"]) >= MAX_IMAGES:
-                return await message.reply(f"Maximum {MAX_IMAGES} images reached.")
-            session["images"].append((filename, result))
-            _bump(session)
-            count = _effective_image_count(session)
-            await message.reply(
-                f"📥 {count} image(s) received "
-                f"(auto-render after {int(AUTO_FINISH_SILENCE)}s silence)")
+        ext = Path(message.document.file_name or "").suffix.lower()
+        kind = "zip" if ext == ".zip" else "audio" if ext in AUDIO_EXT else "image" if ext in IMAGE_EXT else None
+        if kind:
+            await add_file(message, kind, ext, message.document.file_size or 0)
 
     async def on_text(_, message):
-        """Only handles cancel / early finish — effects are fully automatic."""
-        if not message.from_user or not message.text:
-            return
-        user_id = message.from_user.id
-        session = sessions.get(user_id)
-        if not session or session.get("processing"):
+        s = message.from_user and sessions.get(message.from_user.id)
+        if not s:
             return
         text = message.text.strip().lower()
-        _bump(session)
+        if text in {"cancel", "stop"}:
+            s["stop"].set()
+            if s["state"] != "rendering":
+                close_session(message.from_user.id)
+                await message.reply("🛑 Cancelled.")
+        elif text in {"done", "go", "render", "finish"}:
+            asyncio.create_task(start_render(bot, message.from_user.id))
+        elif s["state"] != "rendering":
+            # typed suggestion, e.g. "romantic 9:16 30s 24fps 720p"
+            changed = False
+            for word in text.split():
+                for key, choices in OPTIONS.items():
+                    for value, _label in choices:
+                        alias = {"fps": value + "fps", "quality": value + "p",
+                                 "length": value + "s"}.get(key, value)
+                        if word == alias and value != "auto":
+                            s["settings"][key], changed = value, True
+            if changed:
+                s["state"], s["last"] = "menu", time.monotonic()
+                await show_menu(bot, s)
 
-        if text in {"cancel", "stop", "x", "abort"}:
-            t = session.get("watcher")
-            if t and not t.done():
-                t.cancel()
-            sessions.pop(user_id, None)
-            work = session.get("work")
-            if work and os.path.isdir(work):
-                shutil.rmtree(work, ignore_errors=True)
-            return await message.reply("🛑 Cancelled.")
-
-        if text in {"finish", "done", "go", "render"}:
-            await _start_render(bot, user_id)
+    async def on_button(_, query):
+        user_id = query.from_user.id
+        s = sessions.get(user_id)
+        _, key, value = query.data.split(":", 2)
+        if not s:
+            return await query.answer("This menu has expired.")
+        if key == "cancel":
+            s["stop"].set()
+            await query.answer("Cancelled")
+            if s["state"] != "rendering":
+                close_session(user_id)
+                await query.message.edit_text("🛑 Cancelled.")
+            return
+        if s["state"] == "rendering":
+            return await query.answer("Already rendering.")
+        await query.answer()
+        if key == "go":
+            asyncio.create_task(start_render(bot, user_id))
+        elif s["settings"].get(key) != value:
+            s["settings"][key], s["last"] = value, time.monotonic()
+            await query.message.edit_reply_markup(keyboard(s))
 
     os.makedirs(WORK_DIR, exist_ok=True)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
     bot.add_handler(MessageHandler(on_photo, filters.photo), group=1)
-    bot.add_handler(MessageHandler(on_document, filters.document), group=1)
+    bot.add_handler(MessageHandler(on_audio, filters.audio | filters.voice), group=1)
+    # group -1: checks the upscaler state before the upscaler handler changes it
+    bot.add_handler(MessageHandler(on_document, filters.document), group=-1)
     bot.add_handler(MessageHandler(on_text, filters.text), group=1)
+    bot.add_handler(CallbackQueryHandler(on_button, filters.regex(r"^iv:")), group=1)
     log.info("image_video handlers registered")
