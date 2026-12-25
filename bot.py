@@ -22,6 +22,7 @@ from upscale import (
     cleanup_user
 )
 from image_video import register_image_video_handlers
+from audio_extract import register_audio_handlers
 
 
 log = logging.getLogger("bot")
@@ -1233,6 +1234,7 @@ async def health_command(_, msg):
 # ============================================================
 
 register_image_video_handlers(bot, skip_document=upscale_waiting.__contains__)
+register_audio_handlers(bot)
 
 
 # ============================================================
