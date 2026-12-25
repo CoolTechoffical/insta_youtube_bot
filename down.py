@@ -1,4 +1,5 @@
 import os
+import asyncio
 import yt_dlp
 
 DOWNLOAD_DIR = "downloads"
@@ -10,6 +11,13 @@ MAX_DURATION = 7200  # 120 minutes (2 hours)
 # Warning thresholds
 WARN_FILE_SIZE = 1.5 * 1024 * 1024 * 1024  # 1.5 GB
 WARN_DURATION = 5400  # 90 minutes
+
+# OpenCV on the server can't decode AV1, so skip it. Prefer 720p or lower.
+_NO_AV1 = "[vcodec!^=?av01][format_id!*=av1]"
+VIDEO_FORMAT = (
+    f"bv*{_NO_AV1}[height<=?720]+ba/b{_NO_AV1}[height<=?720]/"
+    f"bv*{_NO_AV1}+ba/b{_NO_AV1}"
+)
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -24,7 +32,7 @@ def download_video_from_url(url, status_callback=None, max_size=None, max_durati
     
     # First, get video info without downloading
     try:
-        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        with yt_dlp.YoutubeDL({"quiet": True, "format": VIDEO_FORMAT, "noplaylist": True}) as ydl:
             info = ydl.extract_info(url, download=False)
             
             # Get file size - try multiple methods
@@ -83,7 +91,8 @@ def download_video_from_url(url, status_callback=None, max_size=None, max_durati
 
     # Prepare download options
     ydl_opts = {
-    "outtmpl": f"{DOWNLOAD_DIR}/%(id)s.%(ext)s",
+    "format": VIDEO_FORMAT,
+    "outtmpl": f"{DOWNLOAD_DIR}/%(id)s_%(format_id)s.%(ext)s",
     "quiet": False,
     "noplaylist": True,
     "merge_output_format": "mp4",
@@ -165,7 +174,7 @@ def get_video_info(url, max_size=None, max_duration=None):
     Get video information without downloading
     """
     try:
-        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        with yt_dlp.YoutubeDL({"quiet": True, "format": VIDEO_FORMAT, "noplaylist": True}) as ydl:
             info = ydl.extract_info(url, download=False)
             
             # Try multiple ways to get file size
@@ -232,7 +241,7 @@ async def download_with_status(url, status_msg, max_size=None, max_duration=None
     Download video with status updates
     """
     # Get video info first
-    info = get_video_info(url, max_size, max_duration)
+    info = await asyncio.to_thread(get_video_info, url, max_size, max_duration)
     
     if info.get("error"):
         await status_msg.edit(f"❌ Error getting video info: {info['error']}")
@@ -279,7 +288,9 @@ async def download_with_status(url, status_msg, max_size=None, max_duration=None
     
     try:
         # Download the video
-        video_path = download_video_from_url(url, None, max_size, max_duration)
+        video_path = await asyncio.to_thread(
+            download_video_from_url, url, None, max_size, max_duration
+        )
         
         # Verify download was successful
         if not video_path or not os.path.exists(video_path):
