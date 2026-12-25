@@ -427,6 +427,9 @@ async def process_video(video_path, user_id, target, status_msg):
 
             current += 1
 
+            if current % 100 == 0:
+                await asyncio.sleep(0)
+
             if current not in selected_set:
                 continue
 
@@ -461,12 +464,13 @@ async def process_video(video_path, user_id, target, status_msg):
             )
 
             try:
-                await status_msg.edit(
-                    f"Extracting frames...\n"
-                    f"Progress: {progress}%\n"
-                    f"Saved: {saved}/{len(selected_frames)}",
-                    reply_markup=cancel_markup
-                )
+                if saved % 10 == 0 or saved == len(selected_frames):
+                    await status_msg.edit(
+                        f"Extracting frames...\n"
+                        f"Progress: {progress}%\n"
+                        f"Saved: {saved}/{len(selected_frames)}",
+                        reply_markup=cancel_markup
+                    )
             except Exception:
                 pass
 
