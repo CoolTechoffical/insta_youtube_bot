@@ -23,6 +23,7 @@ from upscale import (
 )
 from image_video import register_image_video_handlers
 from audio_extract import register_audio_handlers
+from moderation import register_moderation
 
 
 log = logging.getLogger("bot")
@@ -571,10 +572,17 @@ async def start(_, msg):
         f"• Max Size: {limits['max_size_gb']} GB\n"
         f"• Max Duration: {limits['max_duration_minutes']} minutes\n\n"
         f"⚙ **Commands:**\n"
-        f"/settings <1-200> - Set number of images\n"
-        f"/url <video_url> - Process video from URL\n"
+        f"/settings 1-200 - Set number of images\n"
+        f"/url VIDEO_LINK - Process video from URL\n"
         f"/limits - Show current limits\n\n"
-        f"📦 **Output:** ZIP file with highlights"
+        f"📦 **Output:** ZIP file with highlights\n\n"
+        f"🛡️ **Rules (AI based editing tools):**\n"
+        f"• No fake or misleading videos of anyone\n"
+        f"• No use of a person's images or video without their consent\n"
+        f"• No sexual content of real people without consent\n"
+        f"• Nothing involving anyone under 18\n"
+        f"Misuse can get you banned and your videos removed. "
+        f"Report with /report"
     )
 
 
@@ -582,7 +590,7 @@ async def start(_, msg):
 async def settings(_, msg):
     if len(msg.command) < 2:
         return await msg.reply(
-            "**Usage:** `/settings <1-200>`"
+            "**Usage:** `/settings 1-200`"
         )
 
     try:
@@ -627,7 +635,7 @@ async def url_handler(_, msg):
 
     if len(msg.command) < 2:
         return await msg.reply(
-            "**Usage:** `/url <video_url>`\n\n"
+            "**Usage:** `/url VIDEO_LINK`\n\n"
             "**Example:** `/url https://example.com/video.mp4`"
         )
 
@@ -760,7 +768,7 @@ async def help_command(_, msg):
         f"**📖 Help Guide**\n\n"
         f"**How to use:**\n"
         f"1️⃣ Send me any video file\n"
-        f"2️⃣ Or use `/url <video_link>`\n"
+        f"2️⃣ Or use `/url VIDEO_LINK`\n"
         f"3️⃣ I'll analyse and extract highlights\n"
         f"4️⃣ Get ZIP file with best frames\n\n"
         f"**Settings:**\n"
@@ -1235,6 +1243,7 @@ async def health_command(_, msg):
 
 register_image_video_handlers(bot, skip_document=upscale_waiting.__contains__)
 register_audio_handlers(bot)
+register_moderation(bot)
 
 
 # ============================================================
