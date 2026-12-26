@@ -1,4 +1,4 @@
-"""Images (or a ZIP) + optional music -> edited MP4. Tuned for small servers."""
+"""Images (or a ZIP) + optional music -> edited MP4 (up to 20 min). Tuned for Render free."""
 import asyncio
 import gc
 import logging
@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -31,9 +32,11 @@ MAX_ZIP_SIZE = 100 * 1024 * 1024
 MAX_EXTRACTED_SIZE = 500 * 1024 * 1024
 MAX_AUDIO_SIZE = 30 * 1024 * 1024
 MAX_PIXELS = 40_000_000
-MAX_VIDEO_DURATION = int(os.environ.get("IV_MAX_SECONDS", 300))
-MENU_AFTER = 8        # seconds of silence before showing the options
-AUTO_RENDER = 60      # seconds of silence on the menu before rendering anyway
+MAX_VIDEO_DURATION = int(os.environ.get("IV_MAX_SECONDS", 1200))   # 20 minutes
+LONG_VIDEO = 300      # above this: 480p, 15 fps, fastest preset
+MAX_CLIP = 6.0        # longer videos repeat the images with new effects
+MENU_AFTER = 8
+AUTO_RENDER = 60
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac"}
 WORK_DIR, OUTPUT_DIR = "image_video_work", "output"
@@ -43,33 +46,44 @@ _render_slot = asyncio.Semaphore(1)   # one render at a time (512 MB RAM)
 
 # option -> list of (value, label)
 OPTIONS = {
-    "mood": [("auto", "🤖 Auto"), ("mix", "💞 Auto + Romantic"), ("romantic", "❤️ Romantic"),
-             ("cinematic", "🎬 Cinematic"), ("dreamy", "☁️ Dreamy"), ("golden", "🌅 Golden"),
-             ("cool", "❄️ Cool"), ("vintage", "📼 Vintage"), ("vivid", "🌈 Vivid"),
-             ("noir", "🖤 Noir"), ("energetic", "⚡ Energetic"), ("calm", "🍃 Calm")],
+    "mood": [("romantic", "❤️ Romantic"), ("rose", "🌹 Rose"), ("sunset", "🌇 Sunset love"),
+             ("auto", "🤖 Auto"), ("mix", "💞 Auto+Love"), ("cinematic", "🎬 Cinema"),
+             ("dreamy", "☁️ Dreamy"), ("golden", "🌅 Golden"), ("cool", "❄️ Cool"),
+             ("vintage", "📼 Vintage"), ("vivid", "🌈 Vivid"), ("noir", "🖤 Noir"),
+             ("energetic", "⚡ Energy"), ("calm", "🍃 Calm")],
+    "effect": [("auto", "✨ Auto FX"), ("hearts", "💕 Hearts"), ("sparkle", "🌟 Sparkle"),
+               ("bokeh", "🔮 Bokeh"), ("leak", "🔥 Light leak"), ("none", "No FX")],
     "shape": [("auto", "Auto shape"), ("16:9", "16:9"), ("9:16", "9:16"), ("1:1", "1:1")],
     "quality": [("480", "480p (fast)"), ("720", "720p (slow)")],
     "fps": [("15", "15 fps"), ("24", "24 fps"), ("30", "30 fps")],
-    "length": [("auto", "Auto length"), ("15", "15s"), ("30", "30s"), ("60", "60s"), ("120", "2 min")],
+    "length": [("auto", "Auto length"), ("30", "30s"), ("60", "1 min"), ("120", "2 min"),
+               ("300", "5 min"), ("600", "10 min"), ("900", "15 min"), ("1200", "20 min")],
     "music": [("cut", "✂️ Cut song to video"), ("full", "🎵 Video = song length")],
     "start": [("0", "Song from 0:00"), ("15", "0:15"), ("30", "0:30"), ("60", "1:00")],
     "volume": [("50", "🔈 50%"), ("100", "🔉 100%"), ("150", "🔊 150%"), ("200", "📢 200%")],
 }
-DEFAULTS = {"mood": "auto", "shape": "auto", "quality": "480", "fps": "24", "length": "auto",
-            "music": "cut", "volume": "100", "start": "0"}
+DEFAULTS = {"mood": "romantic", "effect": "auto", "shape": "auto", "quality": "480", "fps": "24",
+            "length": "auto", "music": "cut", "volume": "100", "start": "0"}
 
-# mood: (B,G,R gain), saturation, contrast, lift, vignette, grain, glow, transitions, motions, sec
+LOVE_T = ["heart", "dissolve", "blur", "zoomin", "circle", "flash", "push_left", "zoomout", "diamond"]
+LOVE_M = ["in", "out", "tilt_in", "left", "pulse", "right", "tilt_out", "up"]
+ALL_T = ["slide_left", "slide_right", "slide_up", "push_left", "wipe", "zoomin", "zoomout",
+         "spin", "whip", "blinds", "diamond", "dissolve"]
+
+# mood: (B,G,R gain), saturation, contrast, lift, vignette, grain, glow, transitions, motions, sec, effect
 MOODS = {
-    "romantic":  ((.96, .99, 1.10), 1.05, .97, 8, .30, 0, .25, ["fade", "circle", "blur"], ["in", "left"], 2.6),
-    "cinematic": ((1.06, 1.0, 1.04), .95, 1.10, -4, .35, 4, .08, ["fade", "black", "wipe"], ["in", "out", "right"], 2.4),
-    "dreamy":    ((1.04, 1.0, 1.03), .95, .92, 16, .15, 0, .40, ["blur", "fade"], ["in", "up"], 2.8),
-    "golden":    ((.88, 1.02, 1.12), 1.12, 1.03, 4, .22, 0, .18, ["fade", "wipe"], ["right", "out"], 2.3),
-    "cool":      ((1.12, 1.01, .92), 1.0, 1.05, 0, .22, 0, .08, ["slide", "fade"], ["left", "out"], 2.2),
-    "vintage":   ((.88, 1.0, 1.08), .70, .93, 14, .45, 9, 0, ["black", "fade"], ["out", "right"], 2.5),
-    "vivid":     ((1.0, 1.02, 1.04), 1.35, 1.10, 0, .12, 0, 0, ["slide", "zoom", "wipe"], ["in", "left"], 1.8),
-    "noir":      ((1.0, 1.0, 1.0), 0.0, 1.22, -8, .50, 7, 0, ["black", "fade"], ["in", "out"], 2.5),
-    "energetic": ((1.02, 1.0, 1.05), 1.25, 1.12, 0, .15, 0, 0, ["flash", "zoom", "glitch", "slide"], ["punch", "left", "right"], 1.2),
-    "calm":      ((1.02, 1.02, .98), .92, .96, 8, .15, 0, .10, ["fade"], ["left", "right", "up"], 3.0),
+    "romantic":  ((.95, .96, 1.14), 1.22, 1.03, 8, .28, 0, .28, LOVE_T, LOVE_M, 3.0, "hearts"),
+    "rose":      ((1.03, .93, 1.15), 1.18, 1.0, 10, .25, 0, .32, LOVE_T, LOVE_M, 3.0, "bokeh"),
+    "sunset":    ((.86, .99, 1.16), 1.28, 1.06, 4, .28, 0, .25, LOVE_T, LOVE_M, 3.0, "leak"),
+    "cinematic": ((1.06, 1.0, 1.04), .95, 1.10, -4, .35, 4, .08, ["dissolve", "black", "wipe", "zoomin"], ["in", "out", "right"], 2.6, "leak"),
+    "dreamy":    ((1.04, 1.0, 1.03), .95, .92, 16, .15, 0, .40, ["blur", "dissolve", "zoomout"], ["in", "up", "pulse"], 3.0, "bokeh"),
+    "golden":    ((.88, 1.02, 1.12), 1.12, 1.03, 4, .22, 0, .18, ["dissolve", "wipe", "flash"], ["right", "out", "tilt_in"], 2.5, "sparkle"),
+    "cool":      ((1.12, 1.01, .92), 1.0, 1.05, 0, .22, 0, .08, ["slide_left", "dissolve", "blinds"], ["left", "out"], 2.4, "none"),
+    "vintage":   ((.88, 1.0, 1.08), .70, .93, 14, .45, 9, 0, ["black", "dissolve"], ["out", "right"], 2.7, "leak"),
+    "vivid":     ((1.0, 1.02, 1.04), 1.35, 1.10, 0, .12, 0, 0, ALL_T, ["in", "left", "tilt_out"], 2.2, "sparkle"),
+    "noir":      ((1.0, 1.0, 1.0), 0.0, 1.22, -8, .50, 7, 0, ["black", "dissolve"], ["in", "out"], 2.7, "none"),
+    "energetic": ((1.02, 1.0, 1.05), 1.25, 1.12, 0, .15, 0, 0, ["flash", "whip", "spin", "glitch", "zoomin"], ["punch", "shake", "left", "right"], 1.4, "sparkle"),
+    "calm":      ((1.02, 1.02, .98), .92, .96, 8, .15, 0, .10, ["dissolve"], ["left", "right", "up"], 3.2, "none"),
 }
 
 
@@ -79,6 +93,10 @@ class Cancelled(Exception):
 
 def natural_key(v):
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(v))]
+
+
+def smooth(t):
+    return t * t * (3 - 2 * t)
 
 
 # ---------------- IMAGE LOADING AND ANALYSIS ----------------
@@ -98,7 +116,8 @@ def analyze(img, detector):
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
     cv2.normalize(hist, hist)
-    faces = [] if detector.empty() else detector.detectMultiScale(gray, 1.15, 5, minSize=(24, 24))
+    faces = [] if detector is None or detector.empty() else detector.detectMultiScale(
+        gray, 1.15, 5, minSize=(24, 24))
     focus, close = (0.5, 0.45), False
     if len(faces):
         x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
@@ -134,8 +153,7 @@ def plan_moods(stats, choice):
         return [choice] * len(stats)
     scenes = [[0]]
     for i in range(1, len(stats)):
-        same = cv2.compareHist(stats[i - 1]["hist"], stats[i]["hist"], cv2.HISTCMP_CORREL) > 0.55
-        if same:
+        if cv2.compareHist(stats[i - 1]["hist"], stats[i]["hist"], cv2.HISTCMP_CORREL) > 0.55:
             scenes[-1].append(i)
         else:
             scenes.append([i])
@@ -171,9 +189,18 @@ def fit_canvas(img, w, h):
     return bg
 
 
+def balance(img):
+    """Even out brightness and colour casts so every photo gets the same final look."""
+    means = np.array(cv2.mean(img)[:3]) + 1
+    gray = means.mean()
+    gain = (1 + (gray / means - 1) * 0.5) * np.clip(1 + (118 / gray - 1) * 0.5, 0.85, 1.25)
+    return cv2.multiply(img, (float(gain[0]), float(gain[1]), float(gain[2]), 0))
+
+
 def grade(img, mood):
-    """Colour, glow and vignette are applied once per image to save CPU."""
+    """Colour, glow and vignette are applied once per clip to save CPU."""
     gain, sat, con, lift, vig, _, glow = MOODS[mood][:7]
+    img = balance(img)
     gray = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
     img = cv2.addWeighted(img, sat, gray, 1 - sat, 0)
     x = np.arange(256, dtype=np.float32)
@@ -190,44 +217,94 @@ def grade(img, mood):
     return cv2.multiply(img, cv2.merge([mask] * 3), dtype=cv2.CV_8U)
 
 
-def motion_frame(img, move, p, focus):
-    """p runs 0..1. Sub-pixel warp keeps zoom and pan smooth."""
+def warp(img, zoom, cx=0.5, cy=0.5, angle=0.0):
     h, w = img.shape[:2]
-    e = p * p * (3 - 2 * p)
+    if angle:   # zoom a little more so rotation shows no empty corners
+        a = abs(math.radians(angle))
+        zoom = max(zoom, math.cos(a) + math.sin(a) * max(w / h, h / w))
+    half_w, half_h = w / (2 * zoom), h / (2 * zoom)
+    x = min(max(cx * w, half_w), w - half_w)
+    y = min(max(cy * h, half_h), h - half_h)
+    m = cv2.getRotationMatrix2D((x, y), angle, zoom)
+    m[0, 2] += w / 2 - x
+    m[1, 2] += h / 2 - y
+    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+def motion_frame(img, move, p, focus):
+    """p runs 0..1."""
+    e = smooth(p)
     fx, fy = (min(0.65, max(0.35, f)) for f in focus)
-    zoom, cx, cy = 1.10, 0.5, 0.5
-    if move == "in":
-        zoom, cx, cy = 1.0 + 0.12 * e, 0.5 + (fx - 0.5) * e, 0.5 + (fy - 0.5) * e
-    elif move == "out":
-        zoom, cx, cy = 1.12 - 0.12 * e, fx + (0.5 - fx) * e, fy + (0.5 - fy) * e
+    zoom, cx, cy, angle = 1.10, 0.5, 0.5, 0.0
+    if move in ("in", "tilt_in"):
+        zoom, cx, cy = 1.0 + 0.18 * e, 0.5 + (fx - 0.5) * e, 0.5 + (fy - 0.5) * e
+        angle = 2.0 * (1 - e) if move == "tilt_in" else 0.0
+    elif move in ("out", "tilt_out"):
+        zoom, cx, cy = 1.18 - 0.18 * e, fx + (0.5 - fx) * e, fy + (0.5 - fy) * e
+        angle = -2.0 * e if move == "tilt_out" else 0.0
     elif move == "punch":
-        zoom = 1.0 + 0.14 * (1 - (1 - p) ** 4)
+        zoom = 1.0 + 0.16 * (1 - (1 - p) ** 4)
+    elif move == "pulse":
+        zoom = 1.04 + 0.05 * abs(math.sin(p * math.pi * 3))
+    elif move == "shake":
+        zoom = 1.10
+        cx += 0.015 * math.sin(p * 40) * (1 - p)
+        cy += 0.015 * math.cos(p * 33) * (1 - p)
     elif move == "left":
         cx = 0.55 - 0.10 * e
     elif move == "right":
         cx = 0.45 + 0.10 * e
     elif move == "up":
         cy = 0.55 - 0.10 * e
-    half_w, half_h = w / (2 * zoom), h / (2 * zoom)
-    x = min(max(cx * w, half_w), w - half_w) - half_w
-    y = min(max(cy * h, half_h), h - half_h) - half_h
-    m = np.float32([[zoom, 0, -x * zoom], [0, zoom, -y * zoom]])
-    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return warp(img, zoom, cx, cy, angle)
+
+
+def heart_points(cx, cy, r):
+    t = np.linspace(0, 2 * math.pi, 24)
+    x = 16 * np.sin(t) ** 3
+    y = -(13 * np.cos(t) - 5 * np.cos(2 * t) - 2 * np.cos(3 * t) - np.cos(4 * t))
+    return np.stack((cx + x * r / 16, cy + y * r / 16), 1).astype(np.int32)
 
 
 def transition(a, b, name, t):
     h, w = a.shape[:2]
-    mix = lambda: cv2.addWeighted(a, 1 - t, b, t, 0)
-    s = int(w * t * t * (3 - 2 * t))
-    if name == "slide":
-        return np.hstack((a[:, s:], b[:, :s]))
+    e = smooth(t)
+    s, v = int(w * e), int(h * e)
+    bump = math.sin(math.pi * t)
+    mix = lambda: cv2.addWeighted(a, 1 - e, b, e, 0)
+    if name in ("slide_left", "push_left"):
+        out = np.hstack((a[:, s:], b[:, :s]))
+        if name == "push_left":
+            out = cv2.blur(out, (1 + 2 * int(8 * bump), 1))
+        return out
+    if name == "slide_right":
+        return np.hstack((b[:, w - s:], a[:, :w - s]))
+    if name == "slide_up":
+        return np.vstack((a[v:], b[:v]))
+    if name == "whip":
+        out = np.hstack((a[:, s:], b[:, :s]))
+        return cv2.blur(out, (1 + 2 * int(30 * bump), 1))
     if name == "wipe":
         out = a.copy()
         out[:, :s] = b[:, :s]
         return out
-    if name == "circle":
+    if name == "blinds":
+        out, band = a.copy(), max(1, h // 8)
+        for y in range(0, h, band):
+            n = int(band * e)
+            out[y:y + n] = b[y:y + n]
+        return out
+    if name in ("circle", "heart", "diamond"):
         mask = np.zeros((h, w), np.uint8)
-        cv2.circle(mask, (w // 2, h // 2), int(math.hypot(w, h) / 2 * t) + 1, 255, -1)
+        full = math.hypot(w, h) / 2
+        if name == "circle":
+            cv2.circle(mask, (w // 2, h // 2), int(full * e) + 1, 255, -1)
+        elif name == "heart":
+            cv2.fillPoly(mask, [heart_points(w // 2, h // 2, full * 2.2 * e + 1)], 255)
+        else:
+            r = int((w + h) / 2 * e) + 1
+            cv2.fillConvexPoly(mask, np.array([(w // 2, h // 2 - r), (w // 2 + r, h // 2),
+                                               (w // 2, h // 2 + r), (w // 2 - r, h // 2)]), 255)
         return np.where(mask[..., None] > 0, b, a)
     if name == "black":
         return cv2.convertScaleAbs(a if t < .5 else b, alpha=abs(1 - 2 * t))
@@ -235,17 +312,58 @@ def transition(a, b, name, t):
         k = 1 - abs(1 - 2 * t)
         return cv2.addWeighted(a if t < .5 else b, 1 - k, np.full_like(a, 255), k, 0)
     if name == "blur":
-        k = 1 + 2 * int(12 * math.sin(math.pi * t))
+        k = 1 + 2 * int(14 * bump)
         return cv2.blur(mix(), (k, k))
-    if name == "zoom":
-        return cv2.addWeighted(a, 1 - t, motion_frame(b, "out", t, (.5, .5)), t, 0)
+    if name == "zoomin":
+        return cv2.addWeighted(warp(a, 1 + 0.6 * e), 1 - e, warp(b, 1.4 - 0.4 * e), e, 0)
+    if name == "zoomout":
+        return cv2.addWeighted(warp(a, 1.4 - 0.4 * (1 - e)), 1 - e, warp(b, 1 + 0.6 * (1 - e)), e, 0)
+    if name == "spin":
+        return warp(a, 1 + bump * .4, angle=40 * e) if t < .5 else warp(b, 1 + bump * .4, angle=-40 * (1 - e))
     if name == "glitch":
         out = (a if t < .5 else b).copy()
-        out[..., 2] = np.roll(out[..., 2], int(18 * math.sin(math.pi * t)), axis=1)
+        out[..., 2] = np.roll(out[..., 2], int(18 * bump), axis=1)
         for y in range(int(t * 97) % 40, h, 70):
-            out[y:y + 14] = np.roll(out[y:y + 14], int(30 * math.sin(math.pi * t)), axis=1)
+            out[y:y + 14] = np.roll(out[y:y + 14], int(30 * bump), axis=1)
         return out
     return mix()
+
+
+# ---------------- ANIMATED OVERLAYS ----------------
+def make_overlay(w, h):
+    rng = np.random.default_rng(7)
+    parts = rng.random((22, 4))          # x, y, size, speed
+    small = (w // 8, h // 8)
+    yy, xx = np.mgrid[0:small[1], 0:small[0]].astype(np.float32)
+
+    def draw(frame, kind, sec):
+        if kind == "none":
+            return frame
+        if kind == "leak":               # warm light drifting across the frame
+            cx = small[0] * (0.5 + 0.6 * math.sin(sec * 0.5))
+            d = ((xx - cx) ** 2 + (yy - small[1] * 0.2) ** 2) / (small[0] * 0.45) ** 2
+            glow = np.clip(1 - d, 0, 1)
+            layer = np.dstack((glow * 15, glow * 45, glow * 90)).astype(np.uint8)
+            return cv2.add(frame, cv2.resize(layer, (w, h)))
+        layer = np.zeros_like(frame)
+        for n, (px, py, size, speed) in enumerate(parts):
+            x = int((px + 0.02 * math.sin(sec * 2 + n)) * w)
+            y = int(((py - sec * (0.04 + 0.08 * speed)) % 1.15 - 0.05) * h)
+            r = max(3, int(min(w, h) * (0.008 + 0.022 * size)))
+            if kind == "hearts":
+                color = (120, 60, 200) if n % 2 else (90, 40, 170)
+                cv2.fillPoly(layer, [heart_points(x, y, r)], color, cv2.LINE_AA)
+            elif kind == "bokeh":
+                cv2.circle(layer, (x, y), r * 2, (50, 35, 70), -1, cv2.LINE_AA)
+            else:                        # sparkle: twinkling crosses
+                x, y = int(px * w), int(py * h)
+                k = max(0.0, math.sin(sec * (2 + 3 * speed) + n)) ** 4
+                c, arm = (int(200 * k), int(230 * k), int(255 * k)), int(r * 1.5 * k)
+                cv2.line(layer, (x - arm, y), (x + arm, y), c, 1, cv2.LINE_AA)
+                cv2.line(layer, (x, y - arm), (x, y + arm), c, 1, cv2.LINE_AA)
+        return cv2.add(frame, layer)
+
+    return draw
 
 
 # ---------------- RENDER ----------------
@@ -268,7 +386,9 @@ def output_size(shape, quality, stats):
 
 
 def render_video(paths, settings, audio, out, progress, stop):
-    detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    detector = None
+    if hasattr(cv2, "CascadeClassifier"):
+        detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     valid, stats = [], []
     for path in paths:
         if stop.is_set():
@@ -281,23 +401,32 @@ def render_video(paths, settings, audio, out, progress, stop):
     if not valid:
         raise ValueError("No valid images found.")
 
-    fps = int(settings["fps"])
-    w, h = output_size(settings["shape"], settings["quality"], stats)
     moods = plan_moods(stats, settings["mood"])
-    secs = [MOODS[m][9] for m in moods]
-    wanted = sum(secs) if settings["length"] == "auto" else float(settings["length"])
+    base_secs = [MOODS[m][9] for m in moods]
+    wanted = sum(base_secs) if settings["length"] == "auto" else float(settings["length"])
     start = int(settings["start"])
     if audio:
         song = audio_seconds(audio)
         if start >= song:
-            start = 0                                # song is shorter than the start point
+            start = 0
         if settings["music"] == "full" and song:
-            wanted = song - start                    # overrides the length option
-    wanted = min(wanted, MAX_VIDEO_DURATION)
+            wanted = song - start
+    wanted = max(1.0, min(wanted, MAX_VIDEO_DURATION))
+
+    long_video = wanted > LONG_VIDEO
+    fps = 15 if long_video else int(settings["fps"])
+    w, h = output_size(settings["shape"], "480" if long_video else settings["quality"], stats)
+
+    # clip list: repeat the images until no clip has to be longer than MAX_CLIP
+    clips = list(range(len(valid)))
+    if wanted / len(valid) > MAX_CLIP:
+        need = math.ceil(wanted / 4.5)
+        clips = [n % len(valid) for n in range(need)]
+    secs = [base_secs[i] for i in clips]
     counts = [max(int(fps * 0.6), round(s * wanted / sum(secs) * fps)) for s in secs]
     total = sum(counts)
     duration = total / fps
-    if duration > MAX_VIDEO_DURATION + 1:
+    if duration > MAX_VIDEO_DURATION + 2:
         raise ValueError("Too many images for the time limit. Send fewer.")
 
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
@@ -307,47 +436,58 @@ def render_video(paths, settings, audio, out, progress, stop):
                 "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
                 "-af", f"volume={int(settings['volume']) / 100},alimiter=limit=0.95:level=0,"
                        f"afade=t=in:d=1,afade=t=out:st={max(0, duration - 2):.2f}:d=2"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast" if long_video else "veryfast",
+            "-crf", "25" if long_video else "23", "-maxrate", "1500k" if long_video else "4000k",
+            "-bufsize", "3000k" if long_video else "8000k", "-pix_fmt", "yuv420p",
             "-threads", "1", "-movflags", "+faststart", out]
 
+    overlay = make_overlay(w, h)
     noise = np.random.default_rng(1)
     grain = [noise.normal(128, 1, (h, w)).astype(np.float32) - 128 for _ in range(4)]
-    done, last, last_pct = 0, None, -5
+    done, last, last_pct = 0, None, -2
     with tempfile.TemporaryFile() as errors:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors)
         try:
-            for i, path in enumerate(valid):
+            for n, i in enumerate(clips):
                 mood = moods[i]
-                trans, moves = MOODS[mood][7], MOODS[mood][8]
-                strength = MOODS[mood][5]
-                base = grade(fit_canvas(load_image(path), w, h), mood)
-                move = "in" if stats[i]["close"] else moves[i % len(moves)]
-                name = trans[i % len(trans)]
-                overlap = min(counts[i] // 3, int(fps * (0.25 if mood == "energetic" else 0.55)))
+                trans, moves, strength = MOODS[mood][7], MOODS[mood][8], MOODS[mood][5]
+                if long_video:
+                    strength = 0         # grain makes encoding much slower
+                effect = settings["effect"]
+                if effect == "auto":
+                    effect = MOODS[mood][10]
+                base = grade(fit_canvas(load_image(valid[i]), w, h), mood)
+                move = moves[n % len(moves)]
+                if stats[i]["close"] and n < len(valid):
+                    move = "in"
+                name = trans[n % len(trans)]
+                overlap = min(counts[n] // 3, int(fps * (0.3 if mood == "energetic" else 0.7)))
                 frame = None
-                for f in range(counts[i]):
+                for f in range(counts[n]):
                     if stop.is_set():
                         raise Cancelled()
-                    frame = motion_frame(base, move, f / max(1, counts[i] - 1), stats[i]["focus"])
+                    frame = motion_frame(base, move, f / max(1, counts[n] - 1), stats[i]["focus"])
                     if strength:
                         g = (grain[f % 4] * strength).astype(np.int16)
                         frame = cv2.add(frame, cv2.merge([g, g, g]), dtype=cv2.CV_8U)
                     shown = frame
                     if last is not None and f < overlap:
                         shown = transition(last, frame, name, (f + 1) / (overlap + 1))
-                    if done < fps // 2:                      # fade in
+                    shown = overlay(shown, effect, done / fps)
+                    if done < fps // 2:
                         shown = cv2.convertScaleAbs(shown, alpha=done / (fps // 2))
-                    if total - done <= fps // 2:             # fade out
+                    if total - done <= fps // 2:
                         shown = cv2.convertScaleAbs(shown, alpha=(total - done - 1) / (fps // 2))
                     proc.stdin.write(np.ascontiguousarray(shown).tobytes())
                     done += 1
                     pct = done * 100 // total
-                    if pct >= last_pct + 5:
+                    if pct >= last_pct + 2:
                         last_pct = pct
-                        progress(pct, i + 1, len(valid))
+                        progress(pct, n + 1, len(clips))
                 last = frame
                 del base
-                gc.collect()
+                if n % 10 == 9:
+                    gc.collect()
             proc.stdin.close()
             if proc.wait() != 0:
                 errors.seek(0)
@@ -356,8 +496,21 @@ def render_video(paths, settings, audio, out, progress, stop):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-    used = sorted(set(moods))
-    return duration, used, (w, h)
+    return duration, sorted(set(moods)), (w, h), fps
+
+
+# ---------------- KEEP RENDER AWAKE ----------------
+async def keep_awake():
+    """Render free sleeps after 15 min without inbound traffic; ping ourselves while rendering."""
+    url = os.environ.get("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+    while True:
+        try:
+            await asyncio.to_thread(lambda: urllib.request.urlopen(url, timeout=30).close())
+        except Exception as error:
+            log.warning("keep-awake ping failed: %s", error)
+        await asyncio.sleep(240)
 
 
 # ---------------- SESSION ----------------
@@ -414,7 +567,7 @@ def keyboard(s):
 
     rows = []
     for key, choices in OPTIONS.items():
-        per_row = 3 if key in ("mood", "fps", "length") else 4
+        per_row = 3 if key in ("mood", "effect", "fps") else 4
         for n in range(0, len(choices), per_row):
             rows.append([btn(key, v, l) for v, l in choices[n:n + per_row]])
     rows.append([Btn("▶️ Create video", callback_data="iv:go:1"),
@@ -426,6 +579,7 @@ def menu_text(s):
     music = "added ✅" if s["audio"] else "none (send an audio file to add it)"
     return (f"🎞️ **{image_count(s)} images ready**\n🎵 Music: {music}\n\n"
             "Choose options, or just tap **Create video**.\n"
+            "Videos over 5 min use 480p 15 fps and can take hours.\n"
             f"Starts automatically after {AUTO_RENDER}s.")
 
 
@@ -466,9 +620,10 @@ async def start_render(bot, user_id):
     s["state"] = "rendering"
     cancel = InlineKeyboardMarkup([[Btn("✖ Cancel", callback_data="iv:cancel:1")]])
     out = os.path.join(s["work"], "video.mp4")
-    status = None
+    status, awake = None, None
     try:
         status = await bot.send_message(s["chat"], "⏳ Waiting to render...", reply_markup=cancel)
+        awake = asyncio.create_task(keep_awake())
         async with _render_slot:
             if s["stop"].is_set():
                 raise Cancelled()
@@ -478,22 +633,24 @@ async def start_render(bot, user_id):
             task = asyncio.create_task(asyncio.to_thread(
                 render_video, paths, s["settings"], s["audio"], out,
                 lambda *p: state.update(p=p), s["stop"]))
-            shown = 0
+            shown, began = 0, time.monotonic()
             while not task.done():
-                await asyncio.wait([task], timeout=5)
+                await asyncio.wait([task], timeout=15)
                 pct, cur, tot = state["p"]
                 if pct > shown and not task.done():
                     shown = pct
+                    left = int((time.monotonic() - began) * (100 - pct) / pct / 60) + 1
                     try:
                         await status.edit_text(
-                            f"🎬 Rendering {pct}%\n📸 {cur}/{tot}", reply_markup=cancel)
+                            f"🎬 Rendering {pct}%\n📸 Clip {cur}/{tot}\n⏳ About {left} min left",
+                            reply_markup=cancel)
                     except Exception:
                         pass
-            duration, moods, (w, h) = await task
+            duration, moods, (w, h), fps = await task
         sent = await bot.send_video(
             s["chat"], out, supports_streaming=True, width=w, height=h, duration=int(duration),
-            caption=(f"🎬 **Your video is ready!**\n⏱️ {int(duration)}s · {w}×{h} · "
-                     f"{s['settings']['fps']} fps\n🎨 {', '.join(moods)}"))
+            caption=(f"🎬 **Your video is ready!**\n⏱️ {int(duration)}s · {w}×{h} · {fps} fps\n"
+                     f"🎨 {', '.join(moods)}"))
         moderation.record(s["chat"], sent.id)
         await status.delete()
     except Cancelled:
@@ -503,6 +660,8 @@ async def start_render(bot, user_id):
         if status:
             await status.edit_text(f"❌ Render failed: {str(error)[:500]}")
     finally:
+        if awake:
+            awake.cancel()
         close_session(user_id)
 
 
@@ -576,14 +735,14 @@ def register_image_video_handlers(bot, skip_document=lambda user_id: False):
         elif text in {"done", "go", "render", "finish"}:
             asyncio.create_task(start_render(bot, message.from_user.id))
         elif s["state"] != "rendering":
-            # typed suggestion, e.g. "romantic 9:16 30s 24fps 720p"
+            # typed suggestion, e.g. "rose hearts 9:16 1200s"
             changed = False
             for word in text.split():
                 for key, choices in OPTIONS.items():
                     for value, _label in choices:
                         alias = {"fps": value + "fps", "quality": value + "p",
                                  "length": value + "s", "volume": value + "%"}.get(key, value)
-                        if word == alias and value != "auto":
+                        if word == alias and value not in ("auto", "none"):
                             s["settings"][key], changed = value, True
             if changed:
                 s["state"], s["last"] = "menu", time.monotonic()
