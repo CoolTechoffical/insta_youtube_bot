@@ -15,6 +15,7 @@ from pathlib import Path
 
 import cv2
 import imageio_ffmpeg
+import moderation
 import numpy as np
 from PIL import Image, ImageOps
 from pyrogram import filters
@@ -51,10 +52,11 @@ OPTIONS = {
     "fps": [("15", "15 fps"), ("24", "24 fps"), ("30", "30 fps")],
     "length": [("auto", "Auto length"), ("15", "15s"), ("30", "30s"), ("60", "60s"), ("120", "2 min")],
     "music": [("cut", "✂️ Cut song to video"), ("full", "🎵 Video = song length")],
+    "start": [("0", "Song from 0:00"), ("15", "0:15"), ("30", "0:30"), ("60", "1:00")],
     "volume": [("50", "🔈 50%"), ("100", "🔉 100%"), ("150", "🔊 150%"), ("200", "📢 200%")],
 }
 DEFAULTS = {"mood": "auto", "shape": "auto", "quality": "480", "fps": "24", "length": "auto",
-            "music": "cut", "volume": "100"}
+            "music": "cut", "volume": "100", "start": "0"}
 
 # mood: (B,G,R gain), saturation, contrast, lift, vignette, grain, glow, transitions, motions, sec
 MOODS = {
@@ -284,8 +286,13 @@ def render_video(paths, settings, audio, out, progress, stop):
     moods = plan_moods(stats, settings["mood"])
     secs = [MOODS[m][9] for m in moods]
     wanted = sum(secs) if settings["length"] == "auto" else float(settings["length"])
-    if audio and settings["music"] == "full":
-        wanted = audio_seconds(audio) or wanted      # overrides the length option
+    start = int(settings["start"])
+    if audio:
+        song = audio_seconds(audio)
+        if start >= song:
+            start = 0                                # song is shorter than the start point
+        if settings["music"] == "full" and song:
+            wanted = song - start                    # overrides the length option
     wanted = min(wanted, MAX_VIDEO_DURATION)
     counts = [max(int(fps * 0.6), round(s * wanted / sum(secs) * fps)) for s in secs]
     total = sum(counts)
@@ -296,7 +303,7 @@ def render_video(paths, settings, audio, out, progress, stop):
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0"]
     if audio:
-        cmd += ["-stream_loop", "-1", "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
+        cmd += ["-stream_loop", "-1", "-ss", str(start), "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
                 "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
                 "-af", f"volume={int(settings['volume']) / 100},alimiter=limit=0.95:level=0,"
                        f"afade=t=in:d=1,afade=t=out:st={max(0, duration - 2):.2f}:d=2"]
@@ -483,10 +490,11 @@ async def start_render(bot, user_id):
                     except Exception:
                         pass
             duration, moods, (w, h) = await task
-        await bot.send_video(
+        sent = await bot.send_video(
             s["chat"], out, supports_streaming=True, width=w, height=h, duration=int(duration),
             caption=(f"🎬 **Your video is ready!**\n⏱️ {int(duration)}s · {w}×{h} · "
                      f"{s['settings']['fps']} fps\n🎨 {', '.join(moods)}"))
+        moderation.record(s["chat"], sent.id)
         await status.delete()
     except Cancelled:
         await status.edit_text("🛑 Cancelled.")
