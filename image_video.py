@@ -23,7 +23,9 @@ from PIL import Image, ImageOps
 from pyrogram import filters
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup
+from video_edit import register_video_edit_handlers
 
+register_video_edit_handlers(bot)
 log = logging.getLogger("image_video")
 cv2.setNumThreads(1)
 
