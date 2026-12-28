@@ -14,6 +14,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import captions
 import cv2
 import imageio_ffmpeg
 import moderation
@@ -53,6 +54,9 @@ OPTIONS = {
              ("energetic", "⚡ Energy"), ("calm", "🍃 Calm")],
     "effect": [("auto", "✨ Auto FX"), ("hearts", "💕 Hearts"), ("sparkle", "🌟 Sparkle"),
                ("bokeh", "🔮 Bokeh"), ("leak", "🔥 Light leak"), ("none", "No FX")],
+    "caption": [("auto", "💬 All styles"), ("classic", "Classic"), ("box", "Box"), ("love", "Love"),
+                ("neon", "Neon"), ("pop", "Pop"), ("typewriter", "Typing"), ("karaoke", "Karaoke"),
+                ("off", "No text")],
     "shape": [("auto", "Auto shape"), ("16:9", "16:9"), ("9:16", "9:16"), ("1:1", "1:1")],
     "quality": [("480", "480p (fast)"), ("720", "720p (slow)")],
     "fps": [("15", "15 fps"), ("24", "24 fps"), ("30", "30 fps")],
@@ -62,7 +66,7 @@ OPTIONS = {
     "start": [("0", "Song from 0:00"), ("15", "0:15"), ("30", "0:30"), ("60", "1:00")],
     "volume": [("50", "🔈 50%"), ("100", "🔉 100%"), ("150", "🔊 150%"), ("200", "📢 200%")],
 }
-DEFAULTS = {"mood": "romantic", "effect": "auto", "shape": "auto", "quality": "480", "fps": "24",
+DEFAULTS = {"mood": "romantic", "effect": "auto", "caption": "auto", "shape": "auto", "quality": "480", "fps": "24",
             "length": "auto", "music": "cut", "volume": "100", "start": "0"}
 
 LOVE_T = ["heart", "dissolve", "blur", "zoomin", "circle", "flash", "push_left", "zoomout", "diamond"]
@@ -441,6 +445,8 @@ def render_video(paths, settings, audio, out, progress, stop):
             "-bufsize", "3000k" if long_video else "8000k", "-pix_fmt", "yuv420p",
             "-threads", "1", "-movflags", "+faststart", out]
 
+    style = settings["caption"]
+    texts = None if style == "off" else captions.get_captions(valid, load_image, stop, settings.get("own"))
     overlay = make_overlay(w, h)
     noise = np.random.default_rng(1)
     grain = [noise.normal(128, 1, (h, w)).astype(np.float32) - 128 for _ in range(4)]
@@ -462,6 +468,7 @@ def render_video(paths, settings, audio, out, progress, stop):
                     move = "in"
                 name = trans[n % len(trans)]
                 overlap = min(counts[n] // 3, int(fps * (0.3 if mood == "energetic" else 0.7)))
+                write = captions.animator(texts[i], w, h, style, n) if texts else None
                 frame = None
                 for f in range(counts[n]):
                     if stop.is_set():
@@ -474,6 +481,8 @@ def render_video(paths, settings, audio, out, progress, stop):
                     if last is not None and f < overlap:
                         shown = transition(last, frame, name, (f + 1) / (overlap + 1))
                     shown = overlay(shown, effect, done / fps)
+                    if write:
+                        shown = write(shown, f / fps, counts[n] / fps)
                     if done < fps // 2:
                         shown = cv2.convertScaleAbs(shown, alpha=done / (fps // 2))
                     if total - done <= fps // 2:
@@ -567,7 +576,7 @@ def keyboard(s):
 
     rows = []
     for key, choices in OPTIONS.items():
-        per_row = 3 if key in ("mood", "effect", "fps") else 4
+        per_row = 3 if key in ("mood", "effect", "fps", "caption") else 4
         for n in range(0, len(choices), per_row):
             rows.append([btn(key, v, l) for v, l in choices[n:n + per_row]])
     rows.append([Btn("▶️ Create video", callback_data="iv:go:1"),
@@ -696,6 +705,8 @@ def register_image_video_handlers(bot, skip_document=lambda user_id: False):
                 return await message.reply("⚠️ Could not read that file, please resend.")
             if kind == "image":
                 s["images"].append((f"{message.id:012d}{ext}", path))
+                if message.caption:      # your own words for this photo
+                    s["settings"].setdefault("own", {})[path] = message.caption.strip()
             else:
                 s[kind] = path
             s["last"] = time.monotonic()
