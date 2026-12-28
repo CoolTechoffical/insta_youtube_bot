@@ -23,9 +23,7 @@ from PIL import Image, ImageOps
 from pyrogram import filters
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup
-from video_edit import register_video_edit_handlers
 
-register_video_edit_handlers(bot)
 log = logging.getLogger("image_video")
 cv2.setNumThreads(1)
 
@@ -791,3 +789,7 @@ def register_image_video_handlers(bot, skip_document=lambda user_id: False):
     bot.add_handler(MessageHandler(on_text, filters.text), group=1)
     bot.add_handler(CallbackQueryHandler(on_button, filters.regex(r"^iv:")), group=1)
     log.info("image_video handlers registered")
+
+    # imported here, not at the top, to avoid a circular import
+    from video_edit import register_video_edit_handlers
+    register_video_edit_handlers(bot)
