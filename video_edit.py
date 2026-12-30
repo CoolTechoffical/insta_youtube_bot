@@ -61,6 +61,111 @@ DEFAULTS = {"mode": "full", "amount": "20", "quality": "480", "look": "romantic"
             "auto": "off", "capstyle": "love", "fade": "on"}
 
 
+OPTIONS = {
+    "category": [
+        ("romance", "❤️ Romance"),
+        ("gaming", "🎮 Gaming"),
+        ("action", "🔥 Action"),
+        ("comedy", "😂 Comedy"),
+        ("emotional", "🥺 Emotional"),
+        ("dance", "💃 Dance"),
+        ("custom", "✨ Custom"),
+    ],
+    "scene": [],        # buttons come from SCENE_LABELS for the chosen category
+    **OPTIONS,
+}
+SCENE_LABELS = {
+    "romance": ["Couple romantic moments", "Kissing", "Hugging", "Romantic dancing",
+                "Couple cuddling", "Romantic bedroom scenes", "Affectionate interactions",
+                "Romantic close-ups", "Interesting romantic moments"],
+    "gaming": ["Headshots", "Kills", "Multi-kills", "Clutch moments", "Squad wipes",
+               "Victory moments", "Funny gameplay", "Epic fights"],
+    "action": ["Fight scenes", "Explosions", "Car chases", "Stunts"],
+    "comedy": ["Funny reactions", "Funny dialogues", "Unexpected moments"],
+    "emotional": ["Crying", "Emotional conversations", "Happy moments"],
+    "dance": ["Solo dancing", "Couple dancing", "Group dancing"],
+}
+# closest measurable clue for each label above (same order); not true recognition
+SCENE_HINTS = {
+    "romance": ["two", "two", "two", "two_moving", "two", "calm", "smile", "face", "smile"],
+    "gaming": ["sudden", "sudden", "loud", "loud", "loud", "loud", "sudden", "motion"],
+    "action": ["motion", "sudden", "motion", "motion"],
+    "comedy": ["smile", "face", "sudden"],
+    "emotional": ["calm", "face", "smile"],
+    "dance": ["solo_moving", "two_moving", "group_moving"],
+}
+OPTIONS["look"].insert(-1, ("suspense", "🌑 Dark"))
+LOOKS["suspense"] = "eq=brightness=-.06:contrast=1.15:saturation=.75,colorbalance=bs=.1,vignette"
+
+# effects applied when a category is chosen (every button can still be changed)
+MOOD_EFFECTS = {
+    "romance":   {"look": "romantic", "slow": "on", "zoom": "on", "fade": "on", "hearts": "on"},
+    "gaming":    {"look": "mass", "slow": "off", "zoom": "on", "fade": "off", "hearts": "off"},
+    "action":    {"look": "cinematic", "slow": "on", "zoom": "on", "fade": "off", "hearts": "off"},
+    "comedy":    {"look": "none", "slow": "off", "zoom": "on", "fade": "off", "hearts": "off"},
+    "emotional": {"look": "cinematic", "slow": "on", "zoom": "off", "fade": "on", "hearts": "off"},
+    "dance":     {"look": "rose", "slow": "off", "zoom": "on", "fade": "on", "hearts": "off"},
+}
+# loud, sudden sound, movement, faces, smiles, warm colour, stillness, darkness
+WEIGHTS = {
+    "custom": (.35, .15, .20, .10, .20, .00, .00, .00),
+    "romance":   (.10, .00, .00, .30, .30, .15, .15, .00),
+    "action":    (.30, .20, .50, .00, .00, .00, .00, .00),
+    "gaming":    (.35, .35, .30, .00, .00, .00, .00, .00),
+    "comedy":    (.20, .30, .05, .10, .35, .00, .00, .00),
+    "emotional": (.05, .00, .00, .45, .05, .10, .35, .00),
+    "dance":     (.35, .05, .45, .15, .00, .00, .00, .00),
+    "suspense":  (.05, .35, .00, .10, .00, .00, .20, .30),
+}
+
+
+DEFAULTS.update(category="romance", scene="all", **MOOD_EFFECTS["romance"])
+
+
+def find_like(path, info, at, band, s):
+    """Seconds where the screen looks like the example at time `at`."""
+    w = 320
+    h = max(2, int(w * info["h"] / info["w"]) // 2 * 2)
+
+    def part(img):          # banner = upper middle of the screen
+        return img[int(h * .12):int(h * .45), w // 4:w * 3 // 4] if band else img
+
+    def read(extra):
+        return [FFMPEG, "-loglevel", "error", *extra, "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+
+    first = subprocess.run(read(["-ss", f"{at:.2f}", "-i", path, "-frames:v", "1",
+                                 "-vf", f"scale={w}:{h}"]), capture_output=True).stdout
+    if len(first) < w * h:
+        return []
+    sample = part(np.frombuffer(first[:w * h], np.uint8).reshape(h, w))
+    if sample.std() < 8:
+        return []
+    proc = subprocess.Popen(read(["-i", path, "-an", "-vf", f"fps=2,scale={w}:{h}"]),
+                            stdout=subprocess.PIPE)
+    frames = []
+    try:
+        while len(raw := proc.stdout.read(w * h)) == w * h:
+            if s["stop"]:
+                raise Cancelled()
+            frames.append(part(np.frombuffer(raw, np.uint8).reshape(h, w)).copy())
+    finally:
+        proc.kill()
+        proc.wait()
+    if not frames:
+        return []
+    # for banners, remove what is always on screen so only the pop-up is compared
+    usual = np.median(np.stack(frames[::max(1, len(frames) // 60)]), axis=0) if band else 0
+    wanted = np.float32(sample - usual)
+    if wanted.std() < 8:
+        return []
+    found = []
+    for n, img in enumerate(frames):
+        match = cv2.matchTemplate(np.float32(img - usual), wanted, cv2.TM_CCOEFF_NORMED)[0, 0]
+        if match > (.6 if band else .75) and (not found or n / 2 - found[-1] >= 6):
+            found.append(n / 2)
+    return found
+
+
 class Cancelled(Exception):
     pass
 
@@ -125,12 +230,12 @@ def look_at_video(path, info, s):
                 mouth = gray[y + fh // 2:y + fh, x:x + fw]
                 smiles += len(smile.detectMultiScale(mouth, 1.6, 18)) > 0
             warm = max(0.0, float(img[..., 2].mean()) - float(img[..., 0].mean())) / 80
-            rows.append((motion, len(faces), smiles, min(warm, 1.0)))
+            rows.append((motion, len(faces), smiles, min(warm, 1.0), 1 - float(gray.mean()) / 255))
             last_gray, last_hist = gray, hist
     finally:
         proc.kill()
         proc.wait()
-    return np.array(rows or [(0, 0, 0, 0)], np.float32), step, marks
+    return np.array(rows or [(0, 0, 0, 0, 0)], np.float32), step, marks
 
 
 def listen(path, info):
@@ -147,23 +252,29 @@ def listen(path, info):
     return np.array(out or [0], np.float32)
 
 
-def scores(rows, step, sound, total, romantic):
+def scores(rows, step, sound, total, category, hint):
     """One score per second from sound and picture together."""
     n = max(1, int(total))
+
     def fit(x):
         x = np.interp(np.arange(n), np.arange(len(x)), x) if len(x) else np.zeros(n)
         return np.clip(x / (np.percentile(x, 95) + 1e-6), 0, 1)
+
     loud = fit(sound)
     jump = np.clip(np.diff(loud, prepend=loud[:1]), 0, 1)       # sudden cheer or beat
     pick = np.minimum((np.arange(n) / step).astype(int), len(rows) - 1)
-    motion = fit(rows[:, 0])[: n] if step == 1 else fit(rows[:, 0][pick])
+    motion = fit(rows[:, 0]) if step == 1 else fit(rows[:, 0][pick])
     faces = np.clip(rows[pick, 1] / 2, 0, 1)
     smiles = np.clip(rows[pick, 2], 0, 1)
-    warm = rows[pick, 3]
-    if romantic:
-        score = .2 * loud + .05 * jump + .05 * motion + .25 * faces + .3 * smiles + .15 * warm
-    else:
-        score = .35 * loud + .15 * jump + .2 * motion + .1 * faces + .2 * smiles
+    signals = (loud, jump, motion, faces, smiles, rows[pick, 3], 1 - motion, rows[pick, 4])
+    score = sum(weight * value for weight, value in zip(WEIGHTS[category], signals))
+    people, moving = rows[pick, 1], motion > .5
+    clues = {"two": people >= 2, "face": people >= 1, "smile": smiles > 0, "loud": loud > .7,
+             "sudden": jump > .3, "motion": moving, "calm": (motion < .3) & (people >= 1),
+             "solo_moving": (people == 1) & moving, "two_moving": (people == 2) & moving,
+             "group_moving": (people >= 3) & moving}
+    if hint in clues:
+        score = score + clues[hint]         # chosen kind of moment comes first
     return np.convolve(score, np.ones(3) / 3, mode="same")[:n]
 
 
@@ -183,10 +294,14 @@ def pick_highlights(score, total, percent):
 
 
 def highlights(s):
-    look = s["settings"]["look"]
-    score = scores(s["rows"], s["step"], s["sound"], s["info"]["seconds"],
-                   look in ("romantic", "rose"))
-    return pick_highlights(score, s["info"]["seconds"], int(s["settings"]["amount"]))
+    cfg, total = s["settings"], s["info"]["seconds"]
+    category, scene = cfg["category"], cfg["scene"]
+    hint = None if scene == "all" else SCENE_HINTS[category][int(scene)]
+    score = scores(s["rows"], s["step"], s["sound"], total, category, hint)
+    for t in s.get("matches", []):          # your example moments go first
+        if int(t) < len(score):
+            score[int(t)] += 5
+    return pick_highlights(score, total, int(cfg["amount"]))
 
 
 def parse_cuts(text, total):
@@ -505,9 +620,14 @@ CANCEL = InlineKeyboardMarkup([[Btn("✖ Cancel", callback_data="ve:cancel:1")]]
 def keyboard(s):
     rows = []
     for key, choices in OPTIONS.items():
+        if key == "scene":
+            labels = SCENE_LABELS.get(s["settings"]["category"])
+            if not labels:
+                continue
+            choices = [("all", "All scenes")] + [(str(i), t) for i, t in enumerate(labels)]
         buttons = [Btn(("✅ " if s["settings"][key] == v else "") + label,
                        callback_data=f"ve:{key}:{v}") for v, label in choices]
-        n = PER_ROW.get(key, 4 if key in ("quality", "outro", "capstyle") else 3)
+        n = PER_ROW.get(key, 2 if key == "scene" else 4 if key in ("quality", "outro", "capstyle") else 3)
         rows += [buttons[i:i + n] for i in range(0, len(buttons), n)]
     merged = []
     for row in rows:
@@ -531,6 +651,11 @@ def report(s):
             "`intro Anu & Arun`\n`outro Forever together`\n"
             "`caption 1:20 Our first dance`\n`caption 2:00-2:15 So happy`\n"
             "`cut 0:10-1:30, 5:00-6:00`\n"
+            "`banner 12:40` finds the same game banner (kill, Booyah)\n"
+            "`like 3:05` finds scenes that look the same\n"
+            "Scene buttons are a closest guess (faces, smiles, sound, movement), "
+            "not true recognition.\n"
+            "Custom or game kills: use `banner` or `like`.\n"
             "Original cut has no effects, intro or outro.")
 
 
@@ -657,6 +782,25 @@ def register_video_edit_handlers(bot):
         word, _sep, rest = message.text.strip().partition(" ")
         word, rest = word.lower(), rest.strip()
         total = s["info"]["seconds"]
+        if word in ("banner", "like"):
+            item = parse_caption(f"{rest} x", total)
+            if not item:
+                return await message.reply(f"Write it like: {word} 2:35")
+            s["state"] = "busy"
+            await message.reply("🔎 Searching the whole video...", reply_markup=CANCEL)
+            try:
+                async with _render_slot:
+                    found = await asyncio.to_thread(
+                        find_like, s["src"], s["info"], item[0], word == "banner", s)
+            except Cancelled:
+                close(message.from_user.id)
+                return await message.reply("🛑 Cancelled.")
+            s["state"] = "menu"
+            if not found:
+                return await message.reply("No matching moment found.", reply_markup=keyboard(s))
+            s["matches"] = sorted(set(s.get("matches", []) + found))
+            times = ", ".join(clock(t) for t in found[:30])
+            return await message.reply(f"✅ Found {len(found)}: {times}", reply_markup=keyboard(s))
         if word == "cut":
             cuts = parse_cuts(rest, total)
             if not cuts:
@@ -694,11 +838,14 @@ def register_video_edit_handlers(bot):
             asyncio.create_task(make(client, user_id, query.message))
         elif s["settings"][key] != value:
             s["settings"][key] = value
+            if key == "category":
+                s["settings"]["scene"] = "all"
+                s["settings"].update(MOOD_EFFECTS.get(value, {}))
             if key == "mode":
                 s["cuts"] = None
             await query.message.edit_reply_markup(keyboard(s))
 
     bot.add_handler(MessageHandler(on_edit, filters.command("edit")), group=2)
-    bot.add_handler(MessageHandler(on_words, filters.regex(r"(?i)^\s*(cut|intro|outro|caption)\b")), group=3)
+    bot.add_handler(MessageHandler(on_words, filters.regex(r"(?i)^\s*(cut|intro|outro|caption|banner|like)\b")), group=3)
     bot.add_handler(CallbackQueryHandler(on_button, filters.regex(r"^ve:")), group=2)
     log.info("video_edit handlers registered")
