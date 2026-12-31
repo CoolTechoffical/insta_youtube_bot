@@ -15,6 +15,7 @@ import library
 import moderation
 import numpy as np
 import romance
+import scan
 from PIL import Image, ImageDraw
 from pyrogram import filters
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
@@ -810,7 +811,8 @@ async def render(s, progress):
     parts = [tuple(r) for r in ranges] if fast else segments(ranges, s["marks"], best + spans)
     seconds = sum(b - a for a, b in parts) * (1.15 if cfg["slow"] == "on" else 1) + 40
     s["kbps"] = min(2500, int(1800 * 8000 / seconds) - 128)     # stay below 2 GB
-    ranked = sorted(best, key=lambda h: -h[2])
+    marked = [(t, min(info["seconds"], t + 5), 99) for t, _ in s.get("tags", [])]
+    ranked = marked + sorted(best, key=lambda h: -h[2])
     files = []
     if not fast:
         W, H = s["size"] = frame_size(cfg, info)
@@ -877,6 +879,7 @@ def keyboard(s):
     rows = merged
     on = any(k.startswith("auto_") for _, k in s.get("tags", []))
     rows.append([Btn(("✅ " if on else "") + "✨ Auto Romance", callback_data="ve:auto:1")])
+    rows.append([Btn("🔍 Scan start to end", callback_data="ve:scan:1")])
     rows.append([Btn("👁 15s preview", callback_data="ve:preview:1"),
                  Btn("💾 Save style", callback_data="ve:save:1")])
     rows.append([Btn("▶️ Create video", callback_data="ve:go:1"), CANCEL.inline_keyboard[0][0]])
@@ -1146,6 +1149,39 @@ def register_video_edit_handlers(bot):
             await query.message.edit_reply_markup(keyboard(s))
             times = ", ".join(clock(t) for t, _ in found)
             return await query.message.reply(f"✨ Auto Romance added {len(found)} moments: {times}")
+        if key == "scan":
+            s["state"] = "busy"
+            wait = await query.message.reply("🔍 Checking the whole video...", reply_markup=CANCEL)
+            try:
+                async with _render_slot:
+                    found = await asyncio.to_thread(scan.scan, s["src"], s["info"], lambda: s["stop"])
+                    if s["stop"]:
+                        raise Cancelled()
+                    for t, _ in found:
+                        photo = os.path.join(s["work"], f"moment_{t}.jpg")
+                        await ffmpeg(["-ss", str(t), "-i", s["src"], "-frames:v", "1",
+                                      "-vf", "scale=480:-2", photo], s)
+                        await client.send_photo(
+                            s["chat"], photo, caption=f"Moment at {clock(t)}. Choose a label:",
+                            reply_markup=tag_keyboard(t))
+                        # marked automatically; your own label replaces it
+                        if all(abs(g[0] - t) >= 8 for g in s["tags"]):
+                            s["tags"].append((float(t), "auto_two"))
+            except Cancelled:
+                close(user_id)
+                return await wait.edit_text("🛑 Cancelled.")
+            except Exception as error:
+                log.exception("scan failed")
+                s["state"] = "menu"
+                return await wait.edit_text(f"❌ Scan failed: {str(error)[:300]}")
+            s["state"] = "menu"
+            if found:
+                s["settings"]["intro"] = "on"       # highlights shown at the start
+                if s["settings"]["quality"] == "orig":
+                    s["settings"]["quality"] = "480"
+            text = f"✅ Marked {len(found)} moments." if found else "No close two-person moments found."
+            await wait.delete()
+            return await query.message.reply(text, reply_markup=keyboard(s))
         if key == "save":
             romance.save_style(user_id, s)
             return await query.message.reply("💾 Saved. New videos will start with this style.")
@@ -1188,8 +1224,11 @@ def register_video_edit_handlers(bot):
         s["tags"] = [g for g in s["tags"] if g[0] != float(at) and not (
             g[1].startswith("auto_") and abs(g[0] - float(at)) < 8)] + [(float(at), key)]
         await query.answer("Added")
-        await query.message.edit_text(f"✅ {romance.TAGS[key][0]} at {clock(float(at))}",
-                                      reply_markup=keyboard(s))
+        done = f"✅ {romance.TAGS[key][0]} at {clock(float(at))}"
+        if query.message.photo:
+            await query.message.edit_caption(done, reply_markup=tag_keyboard(float(at)))
+        else:
+            await query.message.edit_text(done, reply_markup=keyboard(s))
 
     bot.add_handler(CallbackQueryHandler(on_tag, filters.regex(r"^vet:")), group=2)
     bot.add_handler(MessageHandler(on_url, filters.command("editurl")), group=2)
