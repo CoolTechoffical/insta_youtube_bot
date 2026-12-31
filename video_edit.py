@@ -1063,6 +1063,72 @@ def register_video_edit_handlers(bot):
             awake.cancel()
             close(user_id)
 
+    async def run_scan(client, user_id, message):
+        s = sessions[user_id]
+        wait = await message.reply("🔍 Waiting to scan...", reply_markup=CANCEL)
+        awake = asyncio.create_task(keep_awake())       # stops Render from sleeping
+        found, note = [], ""
+
+        async def show(text):
+            try:
+                await wait.edit_text(text, reply_markup=CANCEL)
+            except Exception:
+                pass
+
+        try:
+            async with _render_slot:
+                await show("🔍 Scanning 0%")
+                state, began = {"p": (0, 1)}, time.monotonic()
+                job = asyncio.create_task(asyncio.to_thread(
+                    scan.scan, s["src"], s["info"], lambda: s["stop"],
+                    progress=lambda *p: state.update(p=p)))
+                while not job.done():
+                    await asyncio.wait([job], timeout=10)
+                    done, total = state["p"]
+                    if done and not job.done():
+                        left = int((time.monotonic() - began) * (total - done) / done / 60) + 1
+                        await show(f"🔍 Scanning {done * 100 // total}%\n⏳ About {left} min left")
+                found = await job
+                if s["stop"]:
+                    raise Cancelled()
+                for t, _ in found:
+                    # marked automatically; your own label replaces it
+                    if all(abs(g[0] - t) >= 8 for g in s["tags"]):
+                        s["tags"].append((float(t), "auto_two"))
+                for t, _ in found:
+                    try:
+                        photo = os.path.join(s["work"], f"moment_{t}.jpg")
+                        await ffmpeg(["-ss", str(t), "-i", s["src"], "-frames:v", "1",
+                                      "-vf", "scale=480:-2", photo], s)
+                        await client.send_photo(
+                            s["chat"], photo, caption=f"Moment at {clock(t)}. Choose a label:",
+                            reply_markup=tag_keyboard(t))
+                    except Cancelled:
+                        raise
+                    except Exception:
+                        log.exception("could not send the picture for %s", t)
+                        note = "\nSome pictures could not be sent."
+        except Cancelled:
+            close(user_id)
+            return await show("🛑 Cancelled.")
+        except Exception as error:
+            log.exception("scan failed")
+            s["state"] = "menu"
+            return await message.reply(f"❌ Scan failed: {str(error)[:300]}", reply_markup=keyboard(s))
+        finally:
+            awake.cancel()
+        s["state"] = "menu"
+        if found:
+            s["settings"]["intro"] = "on"               # highlights shown at the start
+            if s["settings"]["quality"] == "orig":
+                s["settings"]["quality"] = "480"
+            times = ", ".join(clock(t) for t, _ in found)
+            text = f"✅ Scan finished. Marked {len(found)}: {times}{note}"
+        else:
+            text = "✅ Scan finished. No two faces close together were found. You can use tag 1:20."
+        await show("🔍 Scanning 100%")
+        await message.reply(text, reply_markup=keyboard(s))
+
     async def on_words(_, message):
         s = message.from_user and sessions.get(message.from_user.id)
         if not s or s["state"] != "menu":
@@ -1151,37 +1217,8 @@ def register_video_edit_handlers(bot):
             return await query.message.reply(f"✨ Auto Romance added {len(found)} moments: {times}")
         if key == "scan":
             s["state"] = "busy"
-            wait = await query.message.reply("🔍 Checking the whole video...", reply_markup=CANCEL)
-            try:
-                async with _render_slot:
-                    found = await asyncio.to_thread(scan.scan, s["src"], s["info"], lambda: s["stop"])
-                    if s["stop"]:
-                        raise Cancelled()
-                    for t, _ in found:
-                        photo = os.path.join(s["work"], f"moment_{t}.jpg")
-                        await ffmpeg(["-ss", str(t), "-i", s["src"], "-frames:v", "1",
-                                      "-vf", "scale=480:-2", photo], s)
-                        await client.send_photo(
-                            s["chat"], photo, caption=f"Moment at {clock(t)}. Choose a label:",
-                            reply_markup=tag_keyboard(t))
-                        # marked automatically; your own label replaces it
-                        if all(abs(g[0] - t) >= 8 for g in s["tags"]):
-                            s["tags"].append((float(t), "auto_two"))
-            except Cancelled:
-                close(user_id)
-                return await wait.edit_text("🛑 Cancelled.")
-            except Exception as error:
-                log.exception("scan failed")
-                s["state"] = "menu"
-                return await wait.edit_text(f"❌ Scan failed: {str(error)[:300]}")
-            s["state"] = "menu"
-            if found:
-                s["settings"]["intro"] = "on"       # highlights shown at the start
-                if s["settings"]["quality"] == "orig":
-                    s["settings"]["quality"] = "480"
-            text = f"✅ Marked {len(found)} moments." if found else "No close two-person moments found."
-            await wait.delete()
-            return await query.message.reply(text, reply_markup=keyboard(s))
+            asyncio.create_task(run_scan(client, user_id, query.message))
+            return
         if key == "save":
             romance.save_style(user_id, s)
             return await query.message.reply("💾 Saved. New videos will start with this style.")
@@ -1189,8 +1226,12 @@ def register_video_edit_handlers(bot):
             s["state"] = "busy"
             wait = await query.message.reply("👁 Making a preview...", reply_markup=CANCEL)
             try:
-                async with _render_slot:
-                    path = await preview(s)
+                awake = asyncio.create_task(keep_awake())
+                try:
+                    async with _render_slot:
+                        path = await preview(s)
+                finally:
+                    awake.cancel()
                 await client.send_video(s["chat"], path, caption="👁 Preview")
                 await wait.delete()
             except Cancelled:
