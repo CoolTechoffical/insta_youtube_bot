@@ -11,6 +11,7 @@ import time
 import captions
 import cv2
 import imageio_ffmpeg
+import library
 import moderation
 import numpy as np
 from PIL import Image, ImageDraw
@@ -46,7 +47,12 @@ OPTIONS = {
              ("none", "No colour")],
     "intro": ON_OFF("Intro"),
     "outro": [("off", "No outro"), ("cuts", "⚡ Quick cuts"), ("frames", "🖼 Photo frames"),
-              ("grid", "🔲 4 in 1")],
+              ("grid", "🔲 4 in 1"), ("reel", "🎞 200-photo reel"), ("wall", "🧱 200-photo wall")],
+    "introstyle": [("teaser", "Teaser"), ("count", "3-2-1"), ("cinema", "Cinema bars")],
+    "trans": [("mix", "🔀 Mix"), ("flash", "Flash"), ("spin", "Spin"), ("shake", "Shake"),
+              ("punch", "Zoom in"), ("plain", "Plain")],
+    "anim": [("slide", "Text slide"), ("bounce", "Bounce"), ("drop", "Drop"), ("side", "From side")],
+    "tag": [("ribbon", "🎀 Ribbon tag"), ("live", "🔴 Dot tag"), ("bar", "▬ Lower bar")],
     "zoom": ON_OFF("Push zoom"),
     "slow": ON_OFF("Slow motion"),
     "hearts": ON_OFF("Hearts"),
@@ -56,7 +62,8 @@ OPTIONS = {
     "fade": ON_OFF("Fades"),
 }
 PER_ROW = {"intro": 2, "zoom": 2, "slow": 2, "hearts": 2, "mark": 2, "auto": 2, "fade": 2}
-DEFAULTS = {"mode": "full", "amount": "20", "quality": "480", "look": "romantic", "intro": "on",
+DEFAULTS = {"introstyle": "teaser", "trans": "mix", "anim": "bounce", "tag": "ribbon",
+            "mode": "full", "amount": "20", "quality": "480", "look": "romantic", "intro": "on",
             "outro": "frames", "zoom": "on", "slow": "off", "hearts": "on", "mark": "on",
             "auto": "off", "capstyle": "love", "fade": "on"}
 
@@ -377,6 +384,66 @@ def hearts_png(path, W, H):
     img.save(path)
 
 
+def moving(anim, y, H, start=0.0):
+    """overlay position for text, animated after `start` seconds."""
+    t = f"max(0\\,t-{start:.2f})"
+    left = f"max(0\\,1-{t}*2.5)"
+    if anim == "bounce":
+        return f"x=0:y='{y}+{H // 5}*exp(-5*{t})*cos(14*{t})'"
+    if anim == "drop":
+        return f"x=0:y='{y}-({y}+{H // 5})*{left}'"
+    if anim == "side":
+        return f"x='-W*{left}':y={y}"
+    return f"x=0:y='{y}+{left}*{H // 5}'"
+
+
+def tag_png(path, style, W, H):
+    """The HIGHLIGHTS tag in three designs."""
+    size = max(14, int(min(W, H) * 0.05))
+    f = captions._font(size)
+    wide = int(ImageDraw.Draw(Image.new("RGBA", (4, 4))).textlength("HIGHLIGHTS", font=f))
+    bw, bh = wide + size * 3, int(size * 1.9)
+    img = Image.new("RGBA", (W if style == "bar" else bw, bh))
+    d = ImageDraw.Draw(img)
+    if style == "ribbon":
+        d.polygon([(0, 0), (bw, 0), (bw - size, bh // 2), (bw, bh), (0, bh)], fill=(214, 30, 90, 235))
+        d.text((size * .8, size * .35), "HIGHLIGHTS", font=f, fill="white")
+    elif style == "live":
+        d.rounded_rectangle((0, 0, bw - 1, bh - 1), bh // 2, fill=(0, 0, 0, 180))
+        d.ellipse((size * .7, bh / 2 - size * .3, size * 1.3, bh / 2 + size * .3), fill=(255, 45, 45))
+        d.text((size * 1.7, size * .35), "HIGHLIGHTS", font=f, fill="white")
+    else:
+        d.rectangle((0, 0, W, bh), fill=(0, 0, 0, 160))
+        d.rectangle((0, 0, W, 4), fill=(255, 196, 0))
+        d.text(((W - wide) / 2, size * .4), "HIGHLIGHTS", font=f, fill=(255, 214, 80))
+    img.save(path)
+
+
+def tag_position(style, W, H):
+    slide = "min(1\\,t*3)"
+    if style == "ribbon":
+        return f"x='-w+w*{slide}':y={H // 14}"
+    if style == "live":
+        return f"x=W-w-{W // 30}:y='-h+(h+{H // 20})*{slide}'"
+    return f"x=0:y='H-h*{slide}'"
+
+
+def entry(kind, W, H):
+    """Short animation at the start of a clip."""
+    if kind == "flash":
+        return ["fade=t=in:d=0.25:color=white"]
+    if kind == "spin":
+        return ["rotate=a='0.25*max(0\\,1-t*2.5)':c=black"]
+    if kind == "shake":
+        return [f"scale={W * 27 // 50 * 2}:{H * 27 // 50 * 2}",
+                f"crop={W}:{H}:x='(iw-ow)/2*(1+sin(t*60)*max(0\\,1-t*2))':y=(ih-oh)/2"]
+    if kind == "punch":
+        grow = "(1+0.35*max(0\\,1-t*3))"
+        return [f"scale=w='trunc({W}*{grow}/2)*2':h='trunc({H}*{grow}/2)*2':eval=frame",
+                f"crop={W}:{H}:x='({W}*{grow}-{W})/2':y='({H}*{grow}-{H})/2'"]
+    return []
+
+
 # ---------------- RENDER ----------------
 async def ffmpeg(args, s):
     if s["stop"]:
@@ -445,7 +512,7 @@ async def encode(s, piece, inputs, graph, length, sound=None, af=None):
     await ffmpeg(args, s)
 
 
-async def clip(s, piece, a, b, high, title=None, quick=False):
+async def clip(s, piece, a, b, high, title=None, quick=False, move="plain"):
     """One part of the video with colour, motion, hearts, badge and captions."""
     cfg, info, src = s["settings"], s["info"], s["src"]
     W, H = s["size"]
@@ -461,8 +528,7 @@ async def clip(s, piece, a, b, high, title=None, quick=False):
         grow = f"(1+0.12*min(t/{length:.2f}\\,1))"
         chain.append(f"scale=w='trunc({W}*{grow}/2)*2':h='trunc({H}*{grow}/2)*2':eval=frame,"
                      f"crop={W}:{H}:x='({W}*{grow}-{W})/2':y='({H}*{grow}-{H})/2'")
-    if high and cfg["mark"] == "on":
-        chain.append("drawbox=x=0:y=0:w=iw:h=ih:color=gold@0.9:t=6")
+    chain += entry(move, W, H)
     if high and cfg["look"] == "mass" or quick:
         chain.append("fade=t=in:d=0.25:color=white")       # flash
     elif cfg["fade"] == "on" and length > 2:
@@ -473,12 +539,13 @@ async def clip(s, piece, a, b, high, title=None, quick=False):
     if cfg["hearts"] == "on" and (high or title):
         layers.append((s["hearts"], f"x=0:y='-mod(t*{H // 9}\\,{H})'"))
     if high and cfg["mark"] == "on" and not title:
-        layers.append((s["badge"], f"x='min(0\\,-{W}+t*{W * 2})':y={H // 20}"))
+        layers.append((s["badge"], tag_position(cfg["tag"], W, H)))
     if title:
         for n, (text, size, at) in enumerate(title):
             path = f"{piece}.title{n}.png"
             text_png(path, text, W, H, cfg["capstyle"], size)
-            layers.append((path, f"x=0:y='{int(H * at)}+max(0\\,1-t*2)*{H // 4}':enable='gte(t,{n * 0.3})'"))
+            layers.append((path, moving(cfg["anim"], int(H * at), H, n * 0.3)
+                           + f":enable='gte(t,{n * 0.3})'"))
     else:
         texts = [(x, y, t) for x, y, t in s["texts"] if x < b and y > a]
         if not texts and high and cfg["auto"] == "on":
@@ -491,8 +558,8 @@ async def clip(s, piece, a, b, high, title=None, quick=False):
             path = f"{piece}.text{n}.png"
             text_png(path, text, W, H, cfg["capstyle"])
             t0, t1 = max(0, x - a) * slow, min(b - a, y - a) * slow
-            layers.append((path, f"x=0:y='{int(H * .76)}+max(0\\,1-(t-{t0:.2f})*3)*{H // 6}'"
-                                 f":enable='between(t,{t0:.2f},{t1:.2f})'"))
+            layers.append((path, moving(cfg["anim"], int(H * .74), H, t0)
+                           + f":enable='between(t,{t0:.2f},{t1:.2f})'"))
     graph, last = "[0:v]" + ",".join(chain) + "[v0]", "v0"
     for n, (png, where) in enumerate(layers, 1):
         inputs += ["-i", png]
@@ -507,6 +574,32 @@ async def clip(s, piece, a, b, high, title=None, quick=False):
 async def intro_parts(s, best):
     """HIGHLIGHTS teaser from the best moments, with your intro text."""
     out = []
+    cfg, (W, H) = s["settings"], s["size"]
+    if cfg["introstyle"] == "count":
+        for number in "321":
+            png = os.path.join(s["work"], f"count_{number}.png")
+            piece = os.path.join(s["work"], f"count_{number}.ts")
+            text_png(png, number, W, H, cfg["capstyle"], 0.3)
+            graph = f"[0:v][1:v]overlay={moving('bounce', '(H-h)/2', H)},format=yuv420p[v]"
+            await encode(s, piece, ["-f", "lavfi", "-i", f"color=c=0x14060f:s={W}x{H}:r=24:d=0.8",
+                                    "-i", png], graph, 0.8)
+            out.append(piece)
+    elif cfg["introstyle"] == "cinema":
+        a, b, _ = best[0]
+        bar = os.path.join(s["work"], "bar.png")
+        title = os.path.join(s["work"], "cinema.png")
+        piece = os.path.join(s["work"], "cinema.ts")
+        length = min(3.0, b - a)
+        Image.new("RGB", (W, H // 2), "black").save(bar)
+        text_png(title, s["intro_text"] or "HIGHLIGHTS", W, H, cfg["capstyle"], 0.1)
+        open_up = f"min(1\\,t/1.2)*{H * 3 // 8}"
+        graph = (f"[0:v]{fit(W, H)},{LOOKS[cfg['look']] or 'null'},fps=24[a];"
+                 f"[a][1:v]overlay=x=0:y='-{open_up}'[b];[b][2:v]overlay=x=0:y='H/2+{open_up}'[c];"
+                 f"[c][3:v]overlay={moving(cfg['anim'], '(H-h)/2', H, 0.8)}:enable='gte(t,0.8)',"
+                 f"format=yuv420p[v]")
+        await encode(s, piece, ["-ss", f"{a:.3f}", "-t", f"{length:.3f}", "-i", s["src"],
+                                "-i", bar, "-i", bar, "-i", title], graph, length)
+        out.append(piece)
     for n, (a, b, _) in enumerate(best[:4]):
         mid = (a + b) / 2
         piece = os.path.join(s["work"], f"intro_{n}.ts")
@@ -557,6 +650,8 @@ async def outro_parts(s, best):
         piece = os.path.join(s["work"], "outro_grid.ts")
         await encode(s, piece, inputs, graph, min(5.0, s["info"]["seconds"]))
         out.append(piece)
+    if kind in ("reel", "wall"):
+        out += await photo_outro(s, best, kind)
     if kind != "off":                              # closing words
         png, piece = os.path.join(s["work"], "end.png"), os.path.join(s["work"], "outro_end.ts")
         text_png(png, s["outro_text"] or "Thank you for watching", W, H, cfg["capstyle"], 0.09)
@@ -564,6 +659,57 @@ async def outro_parts(s, best):
                  f"fade=t=out:st=2.4:d=0.6,format=yuv420p[v]")
         await encode(s, piece, ["-f", "lavfi", "-i", f"color=c=0x14060f:s={W}x{H}:r=24:d=3",
                                 "-i", png], graph, 3.0)
+        out.append(piece)
+    return out
+
+
+async def photo_outro(s, best, kind):
+    """Up to 200 still frames taken from the highlight moments."""
+    W, H = s["size"]
+    spans = [(a, b) for a, b, _ in sorted(best)]
+    total = sum(b - a for a, b in spans)
+    count = max(1, min(200, int(total * 4)))
+    cols = 5 if W >= H else 4
+    size = (W // 2 * 2, H) if kind == "reel" else (W // cols, H // (20 // cols))
+    stills, t_in, span = [], 0.0, 0
+    for n in range(count):
+        want = (n + 0.5) * total / count
+        while want > t_in + spans[span][1] - spans[span][0] and span < len(spans) - 1:
+            t_in += spans[span][1] - spans[span][0]
+            span += 1
+        path = os.path.join(s["work"], f"photo_{n:03d}.jpg")
+        await ffmpeg(["-ss", f"{spans[span][0] + want - t_in:.2f}", "-i", s["src"], "-frames:v", "1",
+                      "-vf", fit(*size), path], s)
+        if os.path.exists(path):
+            stills.append(path)
+    if not stills:
+        return []
+    colour = LOOKS[s["settings"]["look"]] or "null"
+    if kind == "reel":                  # fast photo film with a white frame
+        for n, path in enumerate(stills):
+            os.replace(path, os.path.join(s["work"], f"reel_{n:03d}.jpg"))
+        piece = os.path.join(s["work"], "outro_reel.ts")
+        length = len(stills) * 0.125
+        graph = (f"[0:v]{colour},drawbox=x=0:y=0:w=iw:h=ih:color=white:t={max(4, H // 40)},"
+                 f"fps=24,format=yuv420p[v]")
+        await encode(s, piece, ["-framerate", "8", "-i", os.path.join(s["work"], "reel_%03d.jpg")],
+                     graph, length)
+        return [piece]
+    out = []
+    for page in range(0, len(stills), 20):
+        sheet = Image.new("RGB", (W, H), "white")
+        for i, path in enumerate(stills[page:page + 20]):
+            tile = Image.open(path).convert("RGB").resize((size[0] - 4, size[1] - 4))
+            sheet.paste(tile, (i % cols * size[0] + 2, i // cols * size[1] + 2))
+        png = os.path.join(s["work"], f"wall_{page}.png")
+        sheet.save(png)
+        piece = os.path.join(s["work"], f"outro_wall_{page}.ts")
+        slide = "max(0\\,1-t*2.5)"
+        where = [f"x='W*{slide}':y=0", f"x=0:y='H*{slide}'", f"x='-W*{slide}':y=0",
+                 f"x=0:y='-H*{slide}'"][page // 20 % 4]
+        graph = f"[0:v][1:v]overlay={where},format=yuv420p[v]"
+        await encode(s, piece, ["-f", "lavfi", "-i", f"color=c=0x14060f:s={W}x{H}:r=24:d=1.6",
+                                "-i", png], graph, 1.6)
         out.append(piece)
     return out
 
@@ -584,7 +730,7 @@ async def render(s, progress):
         s["hearts"] = os.path.join(s["work"], "hearts.png")
         s["badge"] = os.path.join(s["work"], "badge.png")
         hearts_png(s["hearts"], W, H)
-        text_png(s["badge"], "HIGHLIGHT", W, H, "box", 0.055)
+        tag_png(s["badge"], cfg["tag"], W, H)
         if cfg["intro"] == "on":
             files += await intro_parts(s, ranked)
     for n, (a, b) in enumerate(parts):
@@ -594,7 +740,9 @@ async def render(s, progress):
                           "-map", "0:a:0?", "-c", "copy", piece], s)
         else:
             high = any(min(b, y) - max(a, x) > (b - a) / 2 for x, y, _ in best)
-            await clip(s, piece, a, b, high)
+            moves = ["flash", "spin", "punch", "shake"]
+            move = moves[n % 4] if cfg["trans"] == "mix" else cfg["trans"]
+            await clip(s, piece, a, b, high, move=move if n else "plain")
         files.append(piece)
         await progress((n + 1) * 95 // len(parts))
     if not fast:
@@ -675,26 +823,20 @@ def register_video_edit_handlers(bot):
     shutil.rmtree(WORK_DIR, ignore_errors=True)     # leftovers from a restart
     os.makedirs(WORK_DIR, exist_ok=True)
 
-    async def on_edit(client, message):
-        user_id = message.from_user.id
-        target = message.reply_to_message
-        media = target and (target.video or target.document)
-        if not media or not (target.video or str(media.mime_type).startswith("video/")):
-            return await message.reply("Reply to a video with /edit")
+    async def start(client, message, user_id, key, title, ref=None, url=None, size=0, media=None):
         if user_id in sessions:
             return await message.reply("Finish or cancel your current edit first.")
-        size = media.file_size or 0
         if size > MAX_SIZE:
             return await message.reply("Maximum size is 2 GB.")
         free = shutil.disk_usage(WORK_DIR).free
-        if free < size * 2.2:
+        if free < max(size * 2.2, 300 * 1024 * 1024):
             return await message.reply(f"Not enough server disk space ({free // 1048576} MB free).")
         work = tempfile.mkdtemp(prefix=f"{user_id}_", dir=WORK_DIR)
         s = sessions[user_id] = {"work": work, "src": os.path.abspath(os.path.join(work, "input")),
                                  "settings": dict(DEFAULTS), "state": "busy", "stop": False,
                                  "cuts": None, "chat": message.chat.id,
                                  "texts": [], "intro_text": "", "outro_text": ""}
-        status = await message.reply("⬇️ Downloading...", reply_markup=CANCEL)
+        status = await message.reply("⏳ Preparing...", reply_markup=CANCEL)
         awake = asyncio.create_task(keep_awake())
         last = [time.monotonic()]
 
@@ -706,14 +848,23 @@ def register_video_edit_handlers(bot):
                 await status.edit_text(f"⬇️ Downloading {done * 100 // total}%", reply_markup=CANCEL)
 
         try:
-            path = await target.download(file_name=s["src"], progress=downloading)
+            await library.load(client)
+            if os.path.exists(os.path.join(library.CACHE, key)) or (not media and not url):
+                if await library.restore(client, user_id, key, s["src"], downloading):
+                    await status.edit_text("📂 Found in history, no download needed.")
+            elif url:
+                await status.edit_text("⬇️ Downloading new video from the link...", reply_markup=CANCEL)
+                await asyncio.to_thread(library.fetch_url, url, s["src"], s)
+            else:
+                await media.download(file_name=s["src"], progress=downloading)
             if s["stop"]:
                 raise Cancelled()
-            if not path:
+            if not os.path.exists(s["src"]):
                 raise RuntimeError("Download failed, please try again.")
             s["info"] = await asyncio.to_thread(probe, s["src"])
             if s["info"]["seconds"] > MAX_SECONDS + 5:
                 raise ValueError("Maximum length is 1 hour.")
+            await library.remember(client, user_id, key, s["src"], title, ref)
             async with _render_slot:
                 await status.edit_text("🔍 Finding scenes and highlights...", reply_markup=CANCEL)
                 s["rows"], s["step"], s["marks"] = await asyncio.to_thread(
@@ -730,9 +881,43 @@ def register_video_edit_handlers(bot):
         except Exception as error:
             log.exception("edit check failed")
             close(user_id)
-            await status.edit_text(f"❌ {str(error)[:400]}")
+            await status.edit_text("🛑 Cancelled." if s["stop"] else f"❌ {str(error)[:400]}")
         finally:
             awake.cancel()
+
+    async def on_url(client, message):
+        parts = message.text.split(maxsplit=1)
+        if len(parts) < 2:
+            return await message.reply("Send: /editurl https://...")
+        url = parts[1].strip()
+        await start(client, message, message.from_user.id, library.key_for(url), url, url=url)
+
+    async def on_history(client, message):
+        await library.load(client)
+        items = library.mine(message.from_user.id)[:10]
+        if not items:
+            return await message.reply("No videos in history yet.")
+        rows = [[Btn(f"✂️ {v['title'][-40:]}", callback_data=f"veh:{k}")] for k, v in items]
+        await message.reply("Tap a video to edit it again:", reply_markup=InlineKeyboardMarkup(rows))
+
+    async def on_pick(client, query):
+        key = query.data.split(":", 1)[1]
+        await library.load(client)
+        item = library.get(query.from_user.id, key)
+        if not item:
+            return await query.answer("Not in your history.")
+        await query.answer()
+        await start(client, query.message, query.from_user.id, key, item["title"])
+
+    async def on_edit(client, message):
+        user_id = message.from_user.id
+        target = message.reply_to_message
+        media = target and (target.video or target.document)
+        if not media or not (target.video or str(media.mime_type).startswith("video/")):
+            return await message.reply("Reply to a video with /edit")
+        title = getattr(media, "file_name", None) or f"Video {time.strftime('%d-%m %H:%M')}"
+        await start(client, message, user_id, library.key_for(media.file_unique_id), title,
+                    ref=(message.chat.id, target.id), size=media.file_size or 0, media=target)
 
     async def make(client, user_id, message):
         s = sessions[user_id]
@@ -848,4 +1033,7 @@ def register_video_edit_handlers(bot):
     bot.add_handler(MessageHandler(on_edit, filters.command("edit")), group=2)
     bot.add_handler(MessageHandler(on_words, filters.regex(r"(?i)^\s*(cut|intro|outro|caption|banner|like)\b")), group=3)
     bot.add_handler(CallbackQueryHandler(on_button, filters.regex(r"^ve:")), group=2)
+    bot.add_handler(MessageHandler(on_url, filters.command("editurl")), group=2)
+    bot.add_handler(MessageHandler(on_history, filters.command("history")), group=2)
+    bot.add_handler(CallbackQueryHandler(on_pick, filters.regex(r"^veh:")), group=2)
     log.info("video_edit handlers registered")
