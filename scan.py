@@ -1,4 +1,5 @@
 """Checks every second of the video for close two-person moments (rules, not a trained AI)."""
+import math
 import os
 import subprocess
 
@@ -28,12 +29,12 @@ def find_faces(gray, front, side):
                 boxes.append((int(x), int(y), int(w), int(h)))
 
     if front is not None:
-        add(front.detectMultiScale(gray, 1.15, 5, minSize=(32, 32)))
-    if side is not None:
-        add(side.detectMultiScale(gray, 1.15, 5, minSize=(32, 32)))
+        add(front.detectMultiScale(gray, 1.2, 4, minSize=(24, 24)))
+    if side is not None and len(boxes) < 2:        # skip when already found
+        add(side.detectMultiScale(gray, 1.2, 4, minSize=(24, 24)))
         width = gray.shape[1]
         add([(width - x - w, y, w, h) for x, y, w, h in
-             side.detectMultiScale(cv2.flip(gray, 1), 1.15, 5, minSize=(32, 32))])
+             side.detectMultiScale(cv2.flip(gray, 1), 1.2, 4, minSize=(24, 24))])
     return boxes
 
 
@@ -50,14 +51,17 @@ def closeness(boxes):
     return best
 
 
-def scan(path, info, stop, front=None, side=None, limit=10):
+def scan(path, info, stop, front=None, side=None, limit=10, progress=None):
     """Returns [(second, strength)] for the strongest moments, in time order."""
     front = front or load_cascade("haarcascade_frontalface_default.xml")
     side = side or load_cascade("haarcascade_profileface.xml")
-    w = 640
-    h = max(2, int(w * info["h"] / info["w"]) // 2 * 2)
+    short = 320                                       # smaller frames = much faster
+    k = short / min(info["w"], info["h"])
+    w, h = max(2, int(info["w"] * k) // 2 * 2), max(2, int(info["h"] * k) // 2 * 2)
+    step = max(1, math.ceil(info["seconds"] / 1200))  # long videos: every few seconds
+    total = max(1, math.ceil(info["seconds"] / step))
     proc = subprocess.Popen([FFMPEG, "-loglevel", "error", "-i", path, "-an", "-vf",
-                             f"fps=1,scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                             f"fps=1/{step},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
                             stdout=subprocess.PIPE)
     scores = []
     try:
@@ -70,13 +74,18 @@ def scan(path, info, stop, front=None, side=None, limit=10):
             if not score and boxes and scores[-2:] and max(scores[-2:]) > 0.5:
                 score = max(scores[-2:]) * 0.8
             scores.append(score)
+            if progress:
+                progress(min(len(scores), total), total)
     finally:
         proc.kill()
         proc.wait()
+    if not scores and not stop():
+        raise RuntimeError("Could not read any picture from this video.")
     chosen = []
     for t in np.argsort(-np.array(scores), kind="stable"):
         if not scores or scores[t] <= 0 or len(chosen) >= limit:
             break
-        if all(abs(int(t) - c) >= 8 for c, _ in chosen):
-            chosen.append((int(t), float(scores[t])))
+        second = int(t) * step
+        if all(abs(second - c) >= 8 for c, _ in chosen):
+            chosen.append((second, float(scores[t])))
     return sorted(chosen)
