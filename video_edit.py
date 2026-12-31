@@ -14,6 +14,7 @@ import imageio_ffmpeg
 import library
 import moderation
 import numpy as np
+import romance
 from PIL import Image, ImageDraw
 from pyrogram import filters
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
@@ -516,11 +517,18 @@ async def clip(s, piece, a, b, high, title=None, quick=False, move="plain"):
     """One part of the video with colour, motion, hearts, badge and captions."""
     cfg, info, src = s["settings"], s["info"], s["src"]
     W, H = s["size"]
-    slow = 1.6 if high and cfg["slow"] == "on" and not quick else 1.0
+    tagged = [] if title or quick else [
+        (t, k) for t, k in s.get("tags", []) if t < b and t + romance.SECONDS > a]
+    main = next((romance.TAGS[k] for t, k in tagged
+                 if min(b, t + romance.SECONDS) - max(a, t) > (b - a) / 2), None)
+    slow = 1.6 if not quick and (high and cfg["slow"] == "on" or main and main[3]) else 1.0
     length = (b - a) * slow
     chain = [fit(W, H)]
-    if LOOKS[cfg["look"]]:
-        chain.append(LOOKS[cfg["look"]])
+    look = main[2] if main else cfg["look"]
+    if LOOKS[look]:
+        chain.append(LOOKS[look])
+    if main and main[3]:
+        chain.append("gblur=sigma=0.5")                    # soft focus
     if slow != 1:
         chain.append(f"setpts={slow}*PTS")
     chain.append("fps=24")
@@ -540,6 +548,13 @@ async def clip(s, piece, a, b, high, title=None, quick=False, move="plain"):
         layers.append((s["hearts"], f"x=0:y='-mod(t*{H // 9}\\,{H})'"))
     if high and cfg["mark"] == "on" and not title:
         layers.append((s["badge"], tag_position(cfg["tag"], W, H)))
+    words = list(s["texts"])
+    for n, (t, key) in enumerate(tagged):
+        t0, t1 = max(0, t - a) * slow, min(b - a, t + romance.SECONDS - a) * slow
+        png = f"{piece}.tag{n}.png"
+        layers.append((png, romance.overlay(png, romance.TAGS[key][1], W, H, t0, t1)))
+        if not any(x < t + romance.SECONDS and y > t for x, y, _ in s["texts"]):
+            words.append((t, t + romance.SECONDS, romance.TAGS[key][4]))
     if title:
         for n, (text, size, at) in enumerate(title):
             path = f"{piece}.title{n}.png"
@@ -547,7 +562,7 @@ async def clip(s, piece, a, b, high, title=None, quick=False, move="plain"):
             layers.append((path, moving(cfg["anim"], int(H * at), H, n * 0.3)
                            + f":enable='gte(t,{n * 0.3})'"))
     else:
-        texts = [(x, y, t) for x, y, t in s["texts"] if x < b and y > a]
+        texts = [(x, y, t) for x, y, t in words if x < b and y > a]
         if not texts and high and cfg["auto"] == "on":
             frame = f"{piece}.jpg"
             await ffmpeg(["-ss", f"{(a + b) / 2:.2f}", "-i", src, "-frames:v", "1", frame], s)
@@ -714,13 +729,67 @@ async def photo_outro(s, best, kind):
     return out
 
 
+async def card(s, name, words):
+    """A short title card between chapters."""
+    W, H = s["size"]
+    png = os.path.join(s["work"], f"{name}.png")
+    piece = os.path.join(s["work"], f"{name}.ts")
+    text_png(png, words, W, H, s["settings"]["capstyle"], 0.1)
+    graph = f"[0:v][1:v]overlay={moving(s['settings']['anim'], '(H-h)/2', H)},format=yuv420p[v]"
+    await encode(s, piece, ["-f", "lavfi", "-i", f"color=c=0x14060f:s={W}x{H}:r=24:d=1.8",
+                            "-i", png], graph, 1.8)
+    return piece
+
+
+async def preview(s):
+    """About 15 seconds at 360p, to check the style before the long render."""
+    total = s["info"]["seconds"]
+    if s["tags"]:
+        at = min(t for t, _ in s["tags"])
+    else:
+        at = max(highlights(s), key=lambda h: h[2])[0]
+    a = max(0.0, min(at - 3, total - 15))
+    cfg = s["settings"]
+    old = cfg["quality"]
+    cfg["quality"] = "360"
+    try:
+        s["size"], s["kbps"] = frame_size(cfg, s["info"]), 800
+        s["hearts"] = os.path.join(s["work"], "hearts.png")
+        s["badge"] = os.path.join(s["work"], "badge.png")
+        hearts_png(s["hearts"], *s["size"])
+        tag_png(s["badge"], cfg["tag"], *s["size"])
+        out = os.path.join(s["work"], "preview.ts")
+        await clip(s, out, a, min(total, a + 15), True)
+        mp4 = os.path.join(s["work"], "preview.mp4")
+        await ffmpeg(["-i", out, "-c", "copy", "-movflags", "+faststart", mp4], s)
+        return mp4
+    finally:
+        cfg["quality"] = old
+
+
+def tag_keyboard(at):
+    buttons = [Btn(t[0], callback_data=f"vet:{int(at)}:{k}") for k, t in romance.TAGS.items()]
+    return InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+
+
+def seconds_of(text):
+    if not re.fullmatch(r"\d+(:\d{1,2}){0,2}", text):
+        return None
+    value = 0
+    for part in text.split(":"):
+        value = value * 60 + int(part)
+    return float(value)
+
+
 async def render(s, progress):
     cfg, info, src = s["settings"], s["info"], s["src"]
     best = highlights(s)
     ranges = s["cuts"] or ([[a, b] for a, b, _ in best] if cfg["mode"] == "high"
                            else [[0.0, info["seconds"]]])
     fast = cfg["quality"] == "orig"          # copy only: no effects, intro or outro
-    parts = [tuple(r) for r in ranges] if fast else segments(ranges, s["marks"], best)
+    spans = [(t, t + romance.SECONDS, 0) for t, _ in s.get("tags", [])]
+    spans += [(t, t, 0) for t, _ in s.get("chapters", [])]
+    parts = [tuple(r) for r in ranges] if fast else segments(ranges, s["marks"], best + spans)
     seconds = sum(b - a for a, b in parts) * (1.15 if cfg["slow"] == "on" else 1) + 40
     s["kbps"] = min(2500, int(1800 * 8000 / seconds) - 128)     # stay below 2 GB
     ranked = sorted(best, key=lambda h: -h[2])
@@ -733,7 +802,10 @@ async def render(s, progress):
         tag_png(s["badge"], cfg["tag"], W, H)
         if cfg["intro"] == "on":
             files += await intro_parts(s, ranked)
+    waiting = sorted(s.get("chapters", []))
     for n, (a, b) in enumerate(parts):
+        while not fast and waiting and waiting[0][0] < b - 1:
+            files.append(await card(s, f"chapter_{len(waiting)}", waiting.pop(0)[1]))
         piece = os.path.join(s["work"], f"part_{n:04d}.ts")
         if fast:
             await ffmpeg(["-ss", f"{a:.3f}", "-i", src, "-t", f"{b - a:.3f}", "-map", "0:v:0",
@@ -785,6 +857,8 @@ def keyboard(s):
         else:
             merged.append(row)
     rows = merged
+    rows.append([Btn("👁 15s preview", callback_data="ve:preview:1"),
+                 Btn("💾 Save style", callback_data="ve:save:1")])
     rows.append([Btn("▶️ Create video", callback_data="ve:go:1"), CANCEL.inline_keyboard[0][0]])
     return InlineKeyboardMarkup(rows)
 
@@ -804,6 +878,8 @@ def report(s):
             "Scene buttons are a closest guess (faces, smiles, sound, movement), "
             "not true recognition.\n"
             "Custom or game kills: use `banner` or `like`.\n"
+            "`tag 1:20` shows kiss and romance labels\n"
+            "`chapter 0:00 First meet` adds a title card\n"
             "Original cut has no effects, intro or outro.")
 
 
@@ -835,7 +911,11 @@ def register_video_edit_handlers(bot):
         s = sessions[user_id] = {"work": work, "src": os.path.abspath(os.path.join(work, "input")),
                                  "settings": dict(DEFAULTS), "state": "busy", "stop": False,
                                  "cuts": None, "chat": message.chat.id,
-                                 "texts": [], "intro_text": "", "outro_text": ""}
+                                 "texts": [], "intro_text": "", "outro_text": "",
+                                 "tags": [], "chapters": []}
+        saved = romance.load_style(user_id)
+        s["settings"].update(saved.get("settings", {}))
+        s["intro_text"], s["outro_text"] = saved.get("intro_text", ""), saved.get("outro_text", "")
         status = await message.reply("⏳ Preparing...", reply_markup=CANCEL)
         awake = asyncio.create_task(keep_awake())
         last = [time.monotonic()]
@@ -967,6 +1047,18 @@ def register_video_edit_handlers(bot):
         word, _sep, rest = message.text.strip().partition(" ")
         word, rest = word.lower(), rest.strip()
         total = s["info"]["seconds"]
+        if word in ("tag", "chapter"):
+            first, _sep, more = rest.partition(" ")
+            at, more = seconds_of(first), more.strip()
+            if at is None or at >= total or (word == "chapter" and not more):
+                return await message.reply("Write it like: tag 1:20  or  chapter 0:00 First meet")
+            if word == "chapter":
+                s["chapters"].append((at, more[:60]))
+            elif more.lower() in romance.TAGS:
+                s["tags"].append((at, more.lower()))
+            else:
+                return await message.reply(f"Choose a label for {clock(at)}:", reply_markup=tag_keyboard(at))
+            return await message.reply("✅ Added", reply_markup=keyboard(s))
         if word in ("banner", "like"):
             item = parse_caption(f"{rest} x", total)
             if not item:
@@ -1018,6 +1110,25 @@ def register_video_edit_handlers(bot):
         if s["state"] != "menu":
             return await query.answer("Already working.")
         await query.answer()
+        if key == "save":
+            romance.save_style(user_id, s)
+            return await query.message.reply("💾 Saved. New videos will start with this style.")
+        if key == "preview":
+            s["state"] = "busy"
+            wait = await query.message.reply("👁 Making a preview...", reply_markup=CANCEL)
+            try:
+                async with _render_slot:
+                    path = await preview(s)
+                await client.send_video(s["chat"], path, caption="👁 Preview")
+                await wait.delete()
+            except Cancelled:
+                close(user_id)
+                return await wait.edit_text("🛑 Cancelled.")
+            except Exception as error:
+                log.exception("preview failed")
+                await wait.edit_text(f"❌ Preview failed: {str(error)[:300]}")
+            s["state"], s["stop"] = "menu", False
+            return
         if key == "go":
             s["state"] = "busy"
             asyncio.create_task(make(client, user_id, query.message))
@@ -1031,8 +1142,19 @@ def register_video_edit_handlers(bot):
             await query.message.edit_reply_markup(keyboard(s))
 
     bot.add_handler(MessageHandler(on_edit, filters.command("edit")), group=2)
-    bot.add_handler(MessageHandler(on_words, filters.regex(r"(?i)^\s*(cut|intro|outro|caption|banner|like)\b")), group=3)
+    bot.add_handler(MessageHandler(on_words, filters.regex(r"(?i)^\s*(cut|intro|outro|caption|banner|like|tag|chapter)\b")), group=3)
     bot.add_handler(CallbackQueryHandler(on_button, filters.regex(r"^ve:")), group=2)
+    async def on_tag(_, query):
+        s = sessions.get(query.from_user.id)
+        _, at, key = query.data.split(":", 2)
+        if not s or s["state"] != "menu" or key not in romance.TAGS:
+            return await query.answer("Send /edit again, or wait for the current job.")
+        s["tags"] = [g for g in s["tags"] if g[0] != float(at)] + [(float(at), key)]
+        await query.answer("Added")
+        await query.message.edit_text(f"✅ {romance.TAGS[key][0]} at {clock(float(at))}",
+                                      reply_markup=keyboard(s))
+
+    bot.add_handler(CallbackQueryHandler(on_tag, filters.regex(r"^vet:")), group=2)
     bot.add_handler(MessageHandler(on_url, filters.command("editurl")), group=2)
     bot.add_handler(MessageHandler(on_history, filters.command("history")), group=2)
     bot.add_handler(CallbackQueryHandler(on_pick, filters.regex(r"^veh:")), group=2)
