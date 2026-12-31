@@ -767,8 +767,26 @@ async def preview(s):
         cfg["quality"] = old
 
 
+def auto_romance(s):
+    """Tags likely romantic moments by itself. Needs faces; never guesses a kiss type."""
+    total, step, rows = s["info"]["seconds"], s["step"], s["rows"]
+    score = scores(rows, step, s["sound"], total, "romance", None)
+    own = [t for t, k in s["tags"] if not k.startswith("auto_")]
+    found = []
+    for a, b, _ in sorted(pick_highlights(score, total, 30), key=lambda h: -h[2]):
+        part = rows[int(a / step):max(int(a / step) + 1, int(b / step))]
+        if not len(part) or part[:, 1].max() < 1 or any(abs(a - t) < 8 for t in own):
+            continue
+        key = "auto_two" if part[:, 1].max() >= 2 else "auto_smile" if part[:, 2].max() else "auto_soft"
+        found.append((min(a + 1, max(0.0, total - 2)), key))
+        if len(found) == 20:
+            break
+    return sorted(found)
+
+
 def tag_keyboard(at):
-    buttons = [Btn(t[0], callback_data=f"vet:{int(at)}:{k}") for k, t in romance.TAGS.items()]
+    buttons = [Btn(t[0], callback_data=f"vet:{int(at)}:{k}") for k, t in romance.TAGS.items()
+               if not k.startswith("auto_")]
     return InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
 
 
@@ -857,6 +875,8 @@ def keyboard(s):
         else:
             merged.append(row)
     rows = merged
+    on = any(k.startswith("auto_") for _, k in s.get("tags", []))
+    rows.append([Btn(("✅ " if on else "") + "✨ Auto Romance", callback_data="ve:auto:1")])
     rows.append([Btn("👁 15s preview", callback_data="ve:preview:1"),
                  Btn("💾 Save style", callback_data="ve:save:1")])
     rows.append([Btn("▶️ Create video", callback_data="ve:go:1"), CANCEL.inline_keyboard[0][0]])
@@ -1055,6 +1075,8 @@ def register_video_edit_handlers(bot):
             if word == "chapter":
                 s["chapters"].append((at, more[:60]))
             elif more.lower() in romance.TAGS:
+                s["tags"] = [g for g in s["tags"]
+                             if not (g[1].startswith("auto_") and abs(g[0] - at) < 8)]
                 s["tags"].append((at, more.lower()))
             else:
                 return await message.reply(f"Choose a label for {clock(at)}:", reply_markup=tag_keyboard(at))
@@ -1110,6 +1132,20 @@ def register_video_edit_handlers(bot):
         if s["state"] != "menu":
             return await query.answer("Already working.")
         await query.answer()
+        if key == "auto":
+            if any(k.startswith("auto_") for _, k in s["tags"]):
+                s["tags"] = [g for g in s["tags"] if not g[1].startswith("auto_")]
+                return await query.message.edit_reply_markup(keyboard(s))
+            found = auto_romance(s)
+            if not found:
+                return await query.message.reply("No clear faces found, so nothing was tagged.")
+            s["tags"] += found
+            s["settings"].update(category="romance", scene="all", **MOOD_EFFECTS["romance"])
+            if s["settings"]["quality"] == "orig":
+                s["settings"]["quality"] = "480"
+            await query.message.edit_reply_markup(keyboard(s))
+            times = ", ".join(clock(t) for t, _ in found)
+            return await query.message.reply(f"✨ Auto Romance added {len(found)} moments: {times}")
         if key == "save":
             romance.save_style(user_id, s)
             return await query.message.reply("💾 Saved. New videos will start with this style.")
@@ -1149,7 +1185,8 @@ def register_video_edit_handlers(bot):
         _, at, key = query.data.split(":", 2)
         if not s or s["state"] != "menu" or key not in romance.TAGS:
             return await query.answer("Send /edit again, or wait for the current job.")
-        s["tags"] = [g for g in s["tags"] if g[0] != float(at)] + [(float(at), key)]
+        s["tags"] = [g for g in s["tags"] if g[0] != float(at) and not (
+            g[1].startswith("auto_") and abs(g[0] - float(at)) < 8)] + [(float(at), key)]
         await query.answer("Added")
         await query.message.edit_text(f"✅ {romance.TAGS[key][0]} at {clock(float(at))}",
                                       reply_markup=keyboard(s))
